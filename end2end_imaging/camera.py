@@ -6,6 +6,8 @@
 
 """Camera contains a lens and a sensor, working as an image simulator in an end-to-end computational imaging pipeline."""
 
+import math
+
 import torch
 
 
@@ -188,6 +190,13 @@ class Camera(Renderer):
                 - "iso": ISO value (int), shape (B,)
                 - "field_center": Field center coordinates (torch.Tensor), shape (B, 2), range [-1, 1]
                 - "depth": Depth map (torch.Tensor), required for "psf_pixel" and "psf_patch_depth_interp"
+                - "lux" (optional): Scene illuminance [lux], shape (B,). Enables physical
+                  exposure: the linear image is treated as reflectance, and the raw signal
+                  follows lux, f-number, exposure time and ISO. Without it, the linear
+                  image maps directly to the full raw range (legacy behavior).
+                - "exposure_time" (optional): Exposure time [s], shape (B,). If absent with
+                  "lux", auto exposure picks it and writes it back to data_dict.
+                - "fnum" (optional): F-number override. Defaults to ``lens.fnum``.
             render_mode (str): Rendering method for lens aberration simulation. Options:
                 - "psf_patch": Per-patch PSF convolution (default)
                 - "psf_map": Spatially-varying PSF map convolution
@@ -258,6 +267,22 @@ class Camera(Renderer):
 
         else:
             raise NotImplementedError(f"Invalid render mode: {render_mode}")
+
+        # -----------------------------------------------
+        # Step 2.5 (optional): Physical exposure, scene lux -> normalized raw signal
+        # -----------------------------------------------
+        if "lux" in data_dict:
+            fnum = data_dict.get("fnum", getattr(self.lens, "fnum", None))
+            if fnum is None:
+                raise ValueError("Lens has no fnum; pass data_dict['fnum'].")
+            lux = torch.as_tensor(data_dict["lux"], dtype=img_lq.dtype, device=img_lq.device)
+            to_luminance = lux.reshape(-1, 1, 1, 1) / math.pi  # Lambertian reflectance -> cd/m^2
+            if "exposure_time" not in data_dict:
+                data_dict["exposure_time"] = sensor.auto_exposure(img_lq * to_luminance, fnum, iso)
+            exposure_time = data_dict["exposure_time"]
+            # Ground truth shares the exposure of the degraded image
+            img_linrgb = sensor.expose(img_linrgb * to_luminance, fnum, exposure_time, iso)
+            img_lq = sensor.expose(img_lq * to_luminance, fnum, exposure_time, iso)
 
         # -----------------------------------------------
         # Step 3: Convert linear RGB to Bayer space

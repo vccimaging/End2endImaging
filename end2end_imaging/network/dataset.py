@@ -57,14 +57,17 @@ class ImageDataset(Dataset):
 class PhotographicDataset(Dataset):
     """Loads images and samples ISO values from a directory. The data dict will be used for image simulation, then network training."""
 
-    def __init__(self, img_dir, img_res=(512, 512), iso_range=(100, 400), is_train=True):
+    def __init__(self, img_dir, img_res=(512, 512), iso_range=(100, 400), lux=None, is_train=True):
         """Initialize the Photographic Dataset.
 
         Args:
             img_dir: Directory containing the images.
             img_res: Image resolution. If int, creates a square image of
                 [img_res, img_res]. Defaults to (512, 512).
-            iso_range: ISO sampling range (low, high). Defaults to (100, 400).
+            iso_range: ISO sampling range (low, high), high exclusive; low == high
+                gives a fixed ISO. Defaults to (100, 400).
+            lux: Fixed scene illuminance [lux]. If set, enables physical exposure
+                in ``Camera.render``. Defaults to None (legacy normalized exposure).
             is_train: Whether this is for training (with augmentation) or
                 testing. Defaults to True.
         """
@@ -77,6 +80,7 @@ class PhotographicDataset(Dataset):
             img_res = (img_res, img_res)
         self.img_res = img_res
         self.iso_range = iso_range
+        self.lux = lux
         self.is_train = is_train
 
         # Training transform with augmentation
@@ -112,6 +116,8 @@ class PhotographicDataset(Dataset):
             A scalar float tensor with the sampled ISO value.
         """
         iso_low, iso_high = self.iso_range
+        if iso_low == iso_high:
+            return torch.tensor(float(iso_low))
         return torch.randint(iso_low, iso_high, (1,))[0].float()
 
     def sample_field(self):
@@ -137,12 +143,15 @@ class PhotographicDataset(Dataset):
             iso = self.sample_iso()
             field_center = self.sample_field()
         
-        return {
+        data = {
             "img": img,
             "iso": iso,
             "iso_scale": 1000, # used to normalize the ISO value
             "field_center": field_center,
         }
+        if self.lux is not None:
+            data["lux"] = torch.tensor(float(self.lux))
+        return data
 
 
 # ======================================

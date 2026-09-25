@@ -42,9 +42,13 @@ train_set:
   res: [512, 512]
   batch_size: 4
   num_workers: 3
+  iso_range: [100, 400]  # (low, high), high exclusive; equal values give a fixed ISO
+  lux: null         # scene illuminance [lux]; e.g. 100 enables physical exposure + auto exposure
 
 eval_set:
   dataset: "./datasets/DIV2K_valid_HR"
   res: [512, 512]
   batch_size: 1
   num_workers: 3
+  iso_range: [100, 400]  # (low, high), high exclusive; equal values give a fixed ISO
+  lux: null         # scene illuminance [lux]; e.g. 100 enables physical exposure + auto exposure

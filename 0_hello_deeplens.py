@@ -49,6 +49,7 @@ def main():
     data_dict = {
         "img": img,                                          # sRGB image, (B, 3, H, W), [0, 1]
         "iso": torch.tensor([200.0]),                        # ISO value
+        # "lux": torch.tensor([100.0]),                      # Optional: scene illuminance -> physical exposure + auto exposure
         "field_center": torch.tensor([[0.0, 0.0]]),          # On-axis (center of field)
     }
 

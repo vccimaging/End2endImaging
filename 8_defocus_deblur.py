@@ -163,10 +163,18 @@ class Trainer:
             download_bsd300("./datasets")
 
         train_dataset = PhotographicDataset(
-            train_set_config["dataset"], img_res=train_set_config["res"], is_train=True
+            train_set_config["dataset"],
+            img_res=train_set_config["res"],
+            iso_range=tuple(train_set_config.get("iso_range", (100, 400))),
+            lux=train_set_config.get("lux"),
+            is_train=True,
         )
         val_dataset = PhotographicDataset(
-            eval_set_config["dataset"], img_res=eval_set_config["res"], is_train=False
+            eval_set_config["dataset"],
+            img_res=eval_set_config["res"],
+            iso_range=tuple(eval_set_config.get("iso_range", (100, 400))),
+            lux=eval_set_config.get("lux"),
+            is_train=False,
         )
 
         self.train_loader = DataLoader(
