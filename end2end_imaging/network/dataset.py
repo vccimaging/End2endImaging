@@ -57,7 +57,9 @@ class ImageDataset(Dataset):
 class PhotographicDataset(Dataset):
     """Loads images and samples ISO values from a directory. The data dict will be used for image simulation, then network training."""
 
-    def __init__(self, img_dir, img_res=(512, 512), iso_range=(100, 400), lux=None, is_train=True):
+    def __init__(
+        self, img_dir, img_res=(512, 512), iso_range=(100, 400), lux=None, exposure_time=None, is_train=True
+    ):
         """Initialize the Photographic Dataset.
 
         Args:
@@ -65,9 +67,12 @@ class PhotographicDataset(Dataset):
             img_res: Image resolution. If int, creates a square image of
                 [img_res, img_res]. Defaults to (512, 512).
             iso_range: ISO sampling range (low, high), high exclusive; low == high
-                gives a fixed ISO. Defaults to (100, 400).
+                gives a fixed ISO. None omits ISO so auto exposure picks it (shutter
+                priority, needs ``lux`` and ``exposure_time``). Defaults to (100, 400).
             lux: Fixed scene illuminance [lux]. If set, enables physical exposure
                 in ``Camera.render``. Defaults to None (legacy normalized exposure).
+            exposure_time: Fixed exposure time [s]. Defaults to None (auto exposure
+                picks it when ``lux`` is set).
             is_train: Whether this is for training (with augmentation) or
                 testing. Defaults to True.
         """
@@ -81,6 +86,7 @@ class PhotographicDataset(Dataset):
         self.img_res = img_res
         self.iso_range = iso_range
         self.lux = lux
+        self.exposure_time = exposure_time
         self.is_train = is_train
 
         # Training transform with augmentation
@@ -113,8 +119,11 @@ class PhotographicDataset(Dataset):
         """Sample an ISO value uniformly from the ISO range.
 
         Returns:
-            A scalar float tensor with the sampled ISO value.
+            A scalar float tensor with the sampled ISO value, or None if
+            ``iso_range`` is None.
         """
+        if self.iso_range is None:
+            return None
         iso_low, iso_high = self.iso_range
         if iso_low == iso_high:
             return torch.tensor(float(iso_low))
@@ -145,10 +154,13 @@ class PhotographicDataset(Dataset):
         
         data = {
             "img": img,
-            "iso": iso,
             "iso_scale": 1000, # used to normalize the ISO value
             "field_center": field_center,
         }
+        if iso is not None:
+            data["iso"] = iso
+        if self.exposure_time is not None:
+            data["exposure_time"] = torch.tensor(float(self.exposure_time))
         if self.lux is not None:
             data["lux"] = torch.tensor(float(self.lux))
         return data

@@ -318,6 +318,26 @@ class TestExposure:
         t = sensor.auto_exposure(lum, fnum=2.8, iso=torch.tensor([100.0], device=device_auto))
         assert t.item() == pytest.approx(1.0)
 
+    def test_shutter_priority_hits_target(self, device_auto):
+        """Shutter priority picks ISO for ae_target; 10x brighter scene gives 10x lower ISO."""
+        sensor = RGBSensor.from_config(CANON_R6).to(device_auto)
+        lum = torch.rand(1, 3, 64, 64, device=device_auto).repeat(2, 1, 1, 1)
+        lum = lum * torch.tensor([10.0, 100.0], device=device_auto).view(2, 1, 1, 1) / math.pi
+        iso = sensor.auto_exposure(lum, fnum=2.8, exposure_time=1 / 60)
+        raw = sensor.expose(lum, 2.8, 1 / 60, iso)
+        metered = raw[:, 1].mean(dim=(-2, -1))
+        assert torch.allclose(metered, torch.full_like(metered, sensor.ae_target), rtol=1e-4)
+        assert iso[0].item() == pytest.approx(10 * iso[1].item(), rel=1e-5)
+
+    def test_auto_exposure_needs_exactly_one(self):
+        """AE refuses both or neither of iso and exposure_time."""
+        sensor = RGBSensor()
+        lum = torch.ones(1, 3, 8, 8)
+        with pytest.raises(ValueError):
+            sensor.auto_exposure(lum, fnum=2.8)
+        with pytest.raises(ValueError):
+            sensor.auto_exposure(lum, fnum=2.8, iso=100.0, exposure_time=0.01)
+
     def test_high_iso_allowed(self, device_auto):
         """Noise model accepts ISO above 800."""
         sensor = RGBSensor()
@@ -326,18 +346,19 @@ class TestExposure:
         assert img_noisy.shape == img.shape
 
 
+@pytest.fixture(scope="module")
+def camera():
+    from end2end_imaging.camera import Camera
+
+    return Camera(
+        lens_file=os.path.join(ROOT, "datasets", "lenses", "camera", "rf50mm_f1.8.json"),
+        sensor_file=CANON_R6,
+        device="cpu",
+    )
+
+
 class TestCameraExposure:
     """Test physical exposure through Camera.render."""
-
-    @pytest.fixture(scope="class")
-    def camera(self):
-        from end2end_imaging.camera import Camera
-
-        return Camera(
-            lens_file=os.path.join(ROOT, "datasets", "lenses", "camera", "rf50mm_f1.8.json"),
-            sensor_file=CANON_R6,
-            device="cpu",
-        )
 
     def test_manual_exposure(self, camera):
         """Manual exposure with fnum override: GT green equals the predicted raw level."""
@@ -367,4 +388,77 @@ class TestCameraExposure:
         assert data["exposure_time"].shape == (2,)
         green = gt[:, [1, 2]].mean(dim=(1, 2, 3))
         assert torch.allclose(green, torch.full_like(green, camera.sensor.ae_target), rtol=0.03)
+
+    def test_shutter_priority(self, camera):
+        """Without iso, AE picks ISO from lux and writes it back for noise and packing."""
+        img = torch.rand(1, 3, 64, 64).repeat(2, 1, 1, 1)
+        data = {
+            "img": img,
+            "exposure_time": torch.tensor([1 / 60, 1 / 60]),
+            "field_center": torch.zeros(2, 2),
+            "lux": torch.tensor([1.0, 10.0]),
+        }
+        lq, gt = camera.render(data, render_mode="psf_patch", output_type="rggbif")
+        iso = data["iso"]
+        assert iso[0].item() == pytest.approx(10 * iso[1].item(), rel=1e-3)
+        assert torch.allclose(lq[:, 4, 0, 0], iso / 1000)
+        green = gt[:, [1, 2]].mean(dim=(1, 2, 3))
+        assert torch.allclose(green, torch.full_like(green, camera.sensor.ae_target), rtol=0.03)
+
+
+class TestRelativeIllumination:
+    """Test the relative illumination slot in Camera."""
+
+    def test_off_by_default(self, camera):
+        img = torch.rand(1, 3, 16, 16)
+        assert camera.ri_map is None
+        assert camera.apply_relative_illumination(img) is img
+
+    def test_patch_orientation(self, camera):
+        """Patch centers sample the full-sensor map: x right, y up, row 0 at the top."""
+        img = torch.ones(2, 3, 64, 64)
+        try:
+            camera.ri_map = torch.linspace(0, 1, 33).repeat(17, 1)  # bright on the right
+            out = camera.apply_relative_illumination(img, torch.tensor([[0.5, 0.0], [-0.5, 0.0]]))
+            assert out.mean(dim=(1, 2, 3)).tolist() == pytest.approx([0.75, 0.25], abs=1e-3)
+
+            camera.ri_map = torch.linspace(1, 0, 17).view(17, 1).repeat(1, 33)  # bright on top
+            out = camera.apply_relative_illumination(img, torch.tensor([[0.0, 0.5], [0.0, -0.5]]))
+            assert out.mean(dim=(1, 2, 3)).tolist() == pytest.approx([0.75, 0.25], abs=1e-3)
+        finally:
+            camera.ri_map = None
+
+    def test_render_applies_to_degraded_only(self, camera):
+        """RI darkens the degraded image and leaves the ground truth unchanged."""
+        data = {
+            "img": torch.rand(1, 3, 64, 64),
+            "iso": torch.tensor([100.0]),
+            "field_center": torch.tensor([[0.3, -0.2]]),
+        }
+        torch.manual_seed(0)  # PSF rays are randomly sampled
+        lq0, gt0 = camera.render(dict(data), render_mode="psf_patch", output_type="rggbif")
+        try:
+            camera.ri_map = torch.full((8, 8), 0.5)
+            torch.manual_seed(0)
+            lq1, gt1 = camera.render(dict(data), render_mode="psf_patch", output_type="rggbif")
+        finally:
+            camera.ri_map = None
+        assert torch.equal(gt0, gt1)
+        assert torch.allclose(lq1[:, :4], 0.5 * lq0[:, :4], atol=1.0 / 14335)
+
+    def test_auto_exposure_meters_unshaded(self, camera):
+        """AE ignores RI: GT stays at ae_target and the degraded image is darker by RI."""
+        data = {
+            "img": torch.rand(1, 3, 64, 64),
+            "exposure_time": torch.tensor([1 / 60]),
+            "field_center": torch.tensor([[0.9, 0.9]]),
+            "lux": torch.tensor([100.0]),
+        }
+        try:
+            camera.ri_map = torch.full((8, 8), 0.4)
+            lq, gt = camera.render(data, render_mode="psf_patch", output_type="rggbif")
+        finally:
+            camera.ri_map = None
+        assert gt[:, [1, 2]].mean().item() == pytest.approx(camera.sensor.ae_target, rel=0.03)
+        assert (lq[:, :4].mean() / gt.mean()).item() == pytest.approx(0.4, rel=0.03)
 

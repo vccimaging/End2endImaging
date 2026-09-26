@@ -148,28 +148,51 @@ class Sensor(nn.Module):
         gain = torch.as_tensor(gain, dtype=luminance.dtype, device=luminance.device)
         return torch.clamp(luminance * gain.reshape(-1, 1, 1, 1), 0.0, 1.0)
 
-    def auto_exposure(self, luminance, fnum, iso, transmittance=0.9, time_range=(1 / 8000, 1.0)):
-        """Auto exposure (ISO priority): pick the exposure time for ``ae_target``.
+    def auto_exposure(
+        self,
+        luminance,
+        fnum,
+        iso=None,
+        exposure_time=None,
+        transmittance=0.9,
+        time_range=(1 / 8000, 1.0),
+        iso_range=(100, 25600),
+    ):
+        """Auto exposure: solve for the missing one of ISO and exposure time.
+
+        - ISO priority: pass ``iso``, returns the exposure time.
+        - Shutter priority: pass ``exposure_time``, returns the ISO.
 
         Meters the mean of the green channel (the ISO reference) before
-        saturation. The exposure is linear in t, so the solve is closed-form.
+        saturation, targeting ``ae_target``. The raw signal is linear in
+        ``t * ISO``, so the solve is closed-form.
 
         Args:
             luminance: Scene luminance at the sensor [cd/m^2], shape (B, C, H, W).
             fnum (float): Lens F-number.
-            iso (float or Tensor): ISO, scalar or (B,).
+            iso (float or Tensor, optional): ISO, scalar or (B,).
+            exposure_time (float or Tensor, optional): Exposure time [s], scalar or (B,).
             transmittance (float, optional): Lens transmittance. Defaults to 0.9.
             time_range (tuple, optional): Shutter limits (min, max) [s].
                 Defaults to ``(1/8000, 1.0)``.
+            iso_range (tuple, optional): ISO limits (min, max).
+                Defaults to ``(100, 25600)``.
 
         Returns:
-            exposure_time: Tensor of shape (B,) [s].
+            Exposure time [s] (ISO priority) or ISO (shutter priority), shape (B,).
+
+        Raises:
+            ValueError: If not exactly one of ``iso`` and ``exposure_time`` is given.
         """
+        if (iso is None) == (exposure_time is None):
+            raise ValueError("Pass exactly one of iso (ISO priority) or exposure_time (shutter priority).")
         metered = luminance[:, 1] if luminance.shape[1] == 3 else luminance.mean(dim=1)
         metered = metered.mean(dim=(-2, -1))  # (B,)
-        gain_per_sec = self.exposure_gain(fnum, 1.0, iso, transmittance)
-        exposure_time = self.ae_target / (metered * gain_per_sec + 1e-12)
-        return exposure_time.clamp(*time_range)
+        # Exposure product t * ISO that brings the metered mean to ae_target
+        product = self.ae_target / (metered * self.exposure_gain(fnum, 1.0, 1.0, transmittance) + 1e-12)
+        if iso is None:
+            return (product / exposure_time).clamp(*iso_range)
+        return (product / iso).clamp(*time_range)
 
     def response_curve(self, img_irr):
         """Apply response curve to the irradiance image to get the raw image.

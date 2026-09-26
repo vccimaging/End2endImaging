@@ -109,15 +109,17 @@ class Trainer:
         train_dataset = PhotographicDataset(
             train_set_config["dataset"],
             img_res=train_set_config["res"],
-            iso_range=tuple(train_set_config.get("iso_range", (100, 400))),
+            iso_range=train_set_config.get("iso_range", (100, 400)),
             lux=train_set_config.get("lux"),
+            exposure_time=train_set_config.get("exposure_time"),
             is_train=True,
         )
         val_dataset = PhotographicDataset(
             eval_set_config["dataset"],
             img_res=eval_set_config["res"],
-            iso_range=tuple(eval_set_config.get("iso_range", (100, 400))),
+            iso_range=eval_set_config.get("iso_range", (100, 400)),
             lux=eval_set_config.get("lux"),
+            exposure_time=eval_set_config.get("exposure_time"),
             is_train=False,
         )
 
