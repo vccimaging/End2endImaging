@@ -71,9 +71,7 @@ class Trainer:
         very large negative magnitude (e.g. -1.0e6) for focus-at-infinity.
         """
         self.camera = Camera(
-            lens_file=camera_args["lens_file"],
-            sensor_file=camera_args["sensor_file"],
-            device=self.device,
+            **{k: v for k, v in camera_args.items() if k != "foc_dist"}, device=self.device
         )
         foc_dist = float(camera_args.get("foc_dist", -10000.0))
         self.camera.lens.refocus(foc_dist=foc_dist)
@@ -167,6 +165,7 @@ class Trainer:
             img_res=train_set_config["res"],
             iso_range=train_set_config.get("iso_range", (100, 400)),
             lux=train_set_config.get("lux"),
+            iso=train_set_config.get("iso"),
             exposure_time=train_set_config.get("exposure_time"),
             is_train=True,
         )
@@ -175,6 +174,7 @@ class Trainer:
             img_res=eval_set_config["res"],
             iso_range=eval_set_config.get("iso_range", (100, 400)),
             lux=eval_set_config.get("lux"),
+            iso=eval_set_config.get("iso"),
             exposure_time=eval_set_config.get("exposure_time"),
             is_train=False,
         )

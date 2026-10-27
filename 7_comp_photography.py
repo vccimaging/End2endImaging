@@ -48,11 +48,7 @@ class Trainer:
 
     def _init_camera(self, camera_args):
         """Initialize the camera (lens + sensor)."""
-        self.camera = Camera(
-            lens_file=camera_args["lens_file"],
-            sensor_file=camera_args["sensor_file"],
-            device=self.device,
-        )
+        self.camera = Camera(**camera_args, device=self.device)
 
     def _init_model(self, net_args, train_args):
         """Initialize the image restoration model and optimizer."""
@@ -111,6 +107,7 @@ class Trainer:
             img_res=train_set_config["res"],
             iso_range=train_set_config.get("iso_range", (100, 400)),
             lux=train_set_config.get("lux"),
+            iso=train_set_config.get("iso"),
             exposure_time=train_set_config.get("exposure_time"),
             is_train=True,
         )
@@ -119,6 +116,7 @@ class Trainer:
             img_res=eval_set_config["res"],
             iso_range=eval_set_config.get("iso_range", (100, 400)),
             lux=eval_set_config.get("lux"),
+            iso=eval_set_config.get("iso"),
             exposure_time=eval_set_config.get("exposure_time"),
             is_train=False,
         )

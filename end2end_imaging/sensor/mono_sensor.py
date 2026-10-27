@@ -29,7 +29,6 @@ class MonoSensor(Sensor):
         wavelengths=None,
         spectral_response=None,
         exposure_calib=1.0,
-        ae_target=0.113,
     ):
         """Initialize a monochrome sensor.
 
@@ -45,9 +44,8 @@ class MonoSensor(Sensor):
             wavelengths (list, optional): Wavelengths for spectral response.
             spectral_response (list, optional): Spectral response values.
             exposure_calib (float): Exposure calibration multiplier. Default 1.0.
-            ae_target (float): Auto-exposure target mean raw signal. Default 0.113.
         """
-        super().__init__(size=size, res=res, exposure_calib=exposure_calib, ae_target=ae_target)
+        super().__init__(size=size, res=res, exposure_calib=exposure_calib)
 
         self.bit = bit
         self.nbit_max = 2**bit - 1
@@ -99,7 +97,6 @@ class MonoSensor(Sensor):
             wavelengths=wavelengths,
             spectral_response=spectral_response,
             exposure_calib=config.get("exposure_calib", 1.0),
-            ae_target=config.get("ae_target", 0.113),
         )
 
     def to(self, device):
@@ -152,13 +149,14 @@ class MonoSensor(Sensor):
         img_linear = self.isp[1].reverse(img)
         return img_linear
 
-    def linrgb2raw(self, img_linear):
+    def linrgb2raw(self, img_linear, quantize=True):
         """Convert linear image to n-bit raw digital number.
 
         Applies spectral response (RGB to Mono) and quantization.
 
         Args:
             img_linear: Tensor of shape (B, C, H, W), range [0, 1].
+            quantize: Round to integer DN. Defaults to True.
 
         Returns:
             img_nbit: Tensor of shape (B, 1, H, W), range [~black_level, 2**bit - 1].
@@ -170,7 +168,8 @@ class MonoSensor(Sensor):
         img_nbit = img_mono * (self.nbit_max - self.black_level) + self.black_level
 
         # 3. Quantize
-        img_nbit = torch.round(img_nbit)
+        if quantize:
+            img_nbit = torch.round(img_nbit)
         return img_nbit
 
     def simu_noise(self, img_raw, iso):

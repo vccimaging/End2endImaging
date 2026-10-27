@@ -8,7 +8,6 @@ physically-based camera simulation.
 """
 
 import json
-import math
 
 import torch
 import torch.nn as nn
@@ -30,8 +29,6 @@ class Sensor(nn.Module):
         pixel_size (float): Physical pixel pitch [mm], ``size[0] / res[0]``.
         exposure_calib (float): Multiplier on the ISO 12232 saturation-based
             exposure model, to match a camera's own ISO rating (SOS/REI).
-        ae_target (float): Auto-exposure target for the mean metered raw
-            signal, normalized to full scale.
         isp (nn.Sequential): ISP pipeline (``GammaCorrection`` by default).
 
     Example:
@@ -39,7 +36,7 @@ class Sensor(nn.Module):
         >>> sensor = Sensor.from_config("sensor.json")
     """
 
-    def __init__(self, size=(8.0, 6.0), res=(4000, 3000), exposure_calib=1.0, ae_target=0.113):
+    def __init__(self, size=(8.0, 6.0), res=(4000, 3000), exposure_calib=1.0):
         """Initialize a minimal sensor.
 
         Args:
@@ -49,10 +46,6 @@ class Sensor(nn.Module):
                 Defaults to ``(4000, 3000)``.
             exposure_calib (float, optional): Exposure calibration multiplier.
                 Defaults to ``1.0``.
-            ae_target (float, optional): Auto-exposure target mean raw signal.
-                Defaults to ``0.113``, the reflected-light meter equation
-                (K = 12.5, lens transmittance 0.9) under the saturation-based
-                ISO model.
         """
         super().__init__()
 
@@ -63,7 +56,6 @@ class Sensor(nn.Module):
 
         # Exposure
         self.exposure_calib = exposure_calib
-        self.ae_target = ae_target
 
         # ISP: gamma correction only
         self.isp = nn.Sequential(
@@ -87,7 +79,6 @@ class Sensor(nn.Module):
             size=config.get("sensor_size", (8.0, 6.0)),
             res=config.get("sensor_res", (4000, 3000)),
             exposure_calib=config.get("exposure_calib", 1.0),
-            ae_target=config.get("ae_target", 0.113),
         )
 
     def to(self, device):
@@ -106,93 +97,54 @@ class Sensor(nn.Module):
     # ===============================
     # Exposure
     # ===============================
-    def exposure_gain(self, fnum, exposure_time, iso, transmittance=0.9):
-        """Normalized raw signal per unit scene luminance [1 / (cd/m^2)].
+    def exposure_gain(self, exposure_time, iso):
+        """Normalized raw signal per lux of sensor-plane illuminance.
 
-        Sensor-plane exposure of an on-axis scene point with luminance L is
-        ``H = pi * L * T * t / (4 * N^2)`` [lux*s]. With ISO 12232
-        saturation-based speed, ``H_sat = 78 / ISO`` fills the full scale, so
-        the normalized raw signal is ``H * ISO / 78``.
+        Exposure is ``H = E * t`` [lux*s]. With ISO 12232 saturation-based
+        speed, ``H_sat = 78 / ISO`` fills the full scale, so the normalized raw
+        signal is ``H * ISO / 78``.
 
         Args:
-            fnum (float): Lens F-number N.
             exposure_time (float or Tensor): Exposure time t [s], scalar or (B,).
             iso (float or Tensor): ISO, scalar or (B,).
-            transmittance (float, optional): Lens transmittance T. Defaults to 0.9.
 
         Returns:
-            gain: Scalar or (B,) tensor.
+            gain: Scalar or (B,) tensor [1 / lux].
         """
-        return (
-            math.pi * transmittance * exposure_time * iso * self.exposure_calib
-            / (4 * fnum**2 * 78.0)
-        )
+        return exposure_time * iso * self.exposure_calib / 78.0
 
-    def expose(self, luminance, fnum, exposure_time, iso, transmittance=0.9):
-        """Convert scene luminance to the normalized raw signal, with saturation.
-
-        Relative illumination (cos^4 falloff, vignetting) is not modeled.
+    def expose(self, irradiance, exposure_time, iso):
+        """Convert sensor-plane illuminance to the normalized raw signal, with saturation.
 
         Args:
-            luminance: Scene luminance [cd/m^2], shape (B, C, H, W). For a
-                Lambertian scene, ``reflectance * lux / pi``.
-            fnum (float): Lens F-number.
+            irradiance: Sensor-plane illuminance E [lux], shape (B, C, H, W).
             exposure_time (float or Tensor): Exposure time [s], scalar or (B,).
             iso (float or Tensor): ISO, scalar or (B,).
-            transmittance (float, optional): Lens transmittance. Defaults to 0.9.
 
         Returns:
             img_raw: Normalized raw signal, shape (B, C, H, W), range [0, 1].
         """
-        gain = self.exposure_gain(fnum, exposure_time, iso, transmittance)
-        gain = torch.as_tensor(gain, dtype=luminance.dtype, device=luminance.device)
-        return torch.clamp(luminance * gain.reshape(-1, 1, 1, 1), 0.0, 1.0)
+        gain = self.exposure_gain(exposure_time, iso)
+        gain = torch.as_tensor(gain, dtype=irradiance.dtype, device=irradiance.device)
+        return torch.clamp(irradiance * gain.reshape(-1, 1, 1, 1), 0.0, 1.0)
 
-    def auto_exposure(
-        self,
-        luminance,
-        fnum,
-        iso=None,
-        exposure_time=None,
-        transmittance=0.9,
-        time_range=(1 / 8000, 1.0),
-        iso_range=(100, 25600),
-    ):
-        """Auto exposure: solve for the missing one of ISO and exposure time.
+    def capture(self, irradiance, exposure_time, iso, noise=True):
+        """Capture a raw image from sensor-plane illuminance, quantizing once.
 
-        - ISO priority: pass ``iso``, returns the exposure time.
-        - Shutter priority: pass ``exposure_time``, returns the ISO.
-
-        Meters the mean of the green channel (the ISO reference) before
-        saturation, targeting ``ae_target``. The raw signal is linear in
-        ``t * ISO``, so the solve is closed-form.
+        Exposure and saturation, color filter sampling, optional noise, then ADC.
 
         Args:
-            luminance: Scene luminance at the sensor [cd/m^2], shape (B, C, H, W).
-            fnum (float): Lens F-number.
-            iso (float or Tensor, optional): ISO, scalar or (B,).
-            exposure_time (float or Tensor, optional): Exposure time [s], scalar or (B,).
-            transmittance (float, optional): Lens transmittance. Defaults to 0.9.
-            time_range (tuple, optional): Shutter limits (min, max) [s].
-                Defaults to ``(1/8000, 1.0)``.
-            iso_range (tuple, optional): ISO limits (min, max).
-                Defaults to ``(100, 25600)``.
+            irradiance: Sensor-plane illuminance [lux], shape (B, C, H, W).
+            exposure_time (float or Tensor): Exposure time [s], scalar or (B,).
+            iso (float or Tensor): ISO, scalar or (B,).
+            noise (bool, optional): Add sensor noise. Defaults to True.
 
         Returns:
-            Exposure time [s] (ISO priority) or ISO (shutter priority), shape (B,).
-
-        Raises:
-            ValueError: If not exactly one of ``iso`` and ``exposure_time`` is given.
+            img_raw: Raw image in digital numbers, e.g. Bayer (B, 1, H, W).
         """
-        if (iso is None) == (exposure_time is None):
-            raise ValueError("Pass exactly one of iso (ISO priority) or exposure_time (shutter priority).")
-        metered = luminance[:, 1] if luminance.shape[1] == 3 else luminance.mean(dim=1)
-        metered = metered.mean(dim=(-2, -1))  # (B,)
-        # Exposure product t * ISO that brings the metered mean to ae_target
-        product = self.ae_target / (metered * self.exposure_gain(fnum, 1.0, 1.0, transmittance) + 1e-12)
-        if iso is None:
-            return (product / exposure_time).clamp(*iso_range)
-        return (product / iso).clamp(*time_range)
+        iso = torch.as_tensor(iso, dtype=irradiance.dtype, device=irradiance.device)
+        raw = self.linrgb2raw(self.expose(irradiance, exposure_time, iso), quantize=not noise)
+        return self.simu_noise(raw, iso) if noise else raw
 
     def response_curve(self, img_irr):
         """Apply response curve to the irradiance image to get the raw image.
@@ -219,26 +171,28 @@ class Sensor(nn.Module):
         # Inverse gamma correction (isp[0] is GammaCorrection)
         return self.isp[0].reverse(img)
 
-    def linrgb2raw(self, img_linear):
+    def linrgb2raw(self, img_linear, quantize=True):
         """Convert linear RGB image to raw sensor space.
 
         For the base Sensor, raw is the linear image itself (identity).
 
         Args:
             img_linear: Tensor of shape (B, C, H, W), range [0, 1].
+            quantize: Unused; the base sensor has no ADC.
 
         Returns:
             img_raw: Tensor of shape (B, C, H, W), range [0, 1].
         """
         return img_linear
 
-    def simu_noise(self, img):
+    def simu_noise(self, img, iso=None):
         """Simulate sensor noise.
 
         Default is identity (no noise).
 
         Args:
             img: Input image
+            iso: Unused.
 
         Returns:
             img: Same image unchanged

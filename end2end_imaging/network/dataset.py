@@ -58,7 +58,14 @@ class PhotographicDataset(Dataset):
     """Loads images and samples ISO values from a directory. The data dict will be used for image simulation, then network training."""
 
     def __init__(
-        self, img_dir, img_res=(512, 512), iso_range=(100, 400), lux=None, exposure_time=None, is_train=True
+        self,
+        img_dir,
+        img_res=(512, 512),
+        iso_range=(100, 400),
+        lux=None,
+        iso=None,
+        exposure_time=None,
+        is_train=True,
     ):
         """Initialize the Photographic Dataset.
 
@@ -66,13 +73,14 @@ class PhotographicDataset(Dataset):
             img_dir: Directory containing the images.
             img_res: Image resolution. If int, creates a square image of
                 [img_res, img_res]. Defaults to (512, 512).
-            iso_range: ISO sampling range (low, high), high exclusive; low == high
-                gives a fixed ISO. None omits ISO so auto exposure picks it (shutter
-                priority, needs ``lux`` and ``exposure_time``). Defaults to (100, 400).
-            lux: Fixed scene illuminance [lux]. If set, enables physical exposure
-                in ``Camera.render``. Defaults to None (legacy normalized exposure).
-            exposure_time: Fixed exposure time [s]. Defaults to None (auto exposure
-                picks it when ``lux`` is set).
+            iso_range: Legacy mode ISO sampling range (low, high), high exclusive;
+                low == high gives a fixed ISO. Defaults to (100, 400).
+            lux: Fixed scene illuminance [lux]. If set, enables physical capture in
+                ``Camera.render``, where auto exposure picks the settings. Defaults
+                to None (legacy mode).
+            iso: Physical mode ISO override (ISO priority). Defaults to None.
+            exposure_time: Physical mode exposure time override [s] (shutter
+                priority). Defaults to None.
             is_train: Whether this is for training (with augmentation) or
                 testing. Defaults to True.
         """
@@ -86,6 +94,7 @@ class PhotographicDataset(Dataset):
         self.img_res = img_res
         self.iso_range = iso_range
         self.lux = lux
+        self.iso = iso
         self.exposure_time = exposure_time
         self.is_train = is_train
 
@@ -119,11 +128,8 @@ class PhotographicDataset(Dataset):
         """Sample an ISO value uniformly from the ISO range.
 
         Returns:
-            A scalar float tensor with the sampled ISO value, or None if
-            ``iso_range`` is None.
+            A scalar float tensor with the sampled ISO value.
         """
-        if self.iso_range is None:
-            return None
         iso_low, iso_high = self.iso_range
         if iso_low == iso_high:
             return torch.tensor(float(iso_low))
@@ -144,12 +150,12 @@ class PhotographicDataset(Dataset):
         if self.is_train:
             # Train transform
             img = self.train_transform(img)
-            iso = self.sample_iso()
+            iso = self.sample_iso() if self.lux is None else self.iso
             field_center = self.sample_field()
         else:
             # Test transform (we can assign fixed field value and ISO value for testing)
             img = self.test_transform(img)
-            iso = self.sample_iso()
+            iso = self.sample_iso() if self.lux is None else self.iso
             field_center = self.sample_field()
         
         data = {
@@ -158,7 +164,7 @@ class PhotographicDataset(Dataset):
             "field_center": field_center,
         }
         if iso is not None:
-            data["iso"] = iso
+            data["iso"] = torch.as_tensor(iso, dtype=torch.float32)
         if self.exposure_time is not None:
             data["exposure_time"] = torch.tensor(float(self.exposure_time))
         if self.lux is not None:

@@ -58,7 +58,6 @@ class RGBSensor(Sensor):
         green_response=None,
         blue_response=None,
         exposure_calib=1.0,
-        ae_target=0.113,
     ):
         """Initialize an RGB sensor with a physics-based noise model and invertible ISP.
 
@@ -80,9 +79,8 @@ class RGBSensor(Sensor):
             green_response (list): Green channel spectral response.
             blue_response (list): Blue channel spectral response.
             exposure_calib (float): Exposure calibration multiplier. Default 1.0.
-            ae_target (float): Auto-exposure target mean raw signal. Default 0.113.
         """
-        super().__init__(size=size, res=res, exposure_calib=exposure_calib, ae_target=ae_target)
+        super().__init__(size=size, res=res, exposure_calib=exposure_calib)
 
         self.bit = bit
         self.nbit_max = 2**bit - 1
@@ -144,7 +142,6 @@ class RGBSensor(Sensor):
             green_response=config.get("green_spectral_response", None),
             blue_response=config.get("blue_spectral_response", None),
             exposure_calib=config.get("exposure_calib", 1.0),
-            ae_target=config.get("ae_target", 0.113),
         )
 
     def to(self, device):
@@ -231,11 +228,12 @@ class RGBSensor(Sensor):
 
         return image
 
-    def linrgb2raw(self, img_linrgb):
+    def linrgb2raw(self, img_linrgb, quantize=True):
         """Convert linear RGB image to raw Bayer space.
 
         Args:
             img_linrgb: Tensor of shape (B, 3, H, W), range [0, 1]
+            quantize: Round to integer DN. Defaults to True.
 
         Returns:
             bayer_nbit: Tensor of shape (B, 1, H, W), range [~black_level, 2**bit - 1]
@@ -245,7 +243,8 @@ class RGBSensor(Sensor):
 
         bayer_float = self.isp.demosaic.reverse(img_linrgb)
         bayer_nbit = bayer_float * (2**bit - 1 - black_level) + black_level
-        bayer_nbit = torch.round(bayer_nbit)
+        if quantize:
+            bayer_nbit = torch.round(bayer_nbit)
         return bayer_nbit
 
     def simu_noise(self, img_raw, iso):
