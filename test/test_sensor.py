@@ -491,3 +491,28 @@ class TestRelativeIllumination:
             camera.ri_map = None
         assert gt[:, [1, 2]].mean().item() == pytest.approx(camera.ae.target, rel=0.03)
         assert (lq[:, :4].mean() / gt.mean()).item() == pytest.approx(0.4, rel=0.03)
+
+
+class TestFieldChannel:
+    """Test the rggbif field channel: radial image height over the sensor half-diagonal."""
+
+    def field(self, camera, field_center, size=64):
+        bayer = torch.full((len(field_center), 1, size, size), 2048.0)
+        data = {"iso": torch.full((len(field_center),), 100.0), "field_center": torch.tensor(field_center)}
+        lq, _ = camera.pack_output(bayer, bayer, data, output_type="rggbif")
+        return lq[:, 5]
+
+    def test_patch_center(self, camera):
+        """Patch centers map through the physical sensor (36 x 24 mm): x and y scale differently."""
+        field = self.field(camera, [[0.5, 0.0], [0.0, 0.5], [1.0, 1.0], [0.0, 0.0]])
+        center = field[:, 15:17, 15:17].mean(dim=(1, 2))
+        r_max = math.hypot(18.0, 12.0)
+        expected = [9.0 / r_max, 6.0 / r_max, 1.0, 0.0]
+        assert center.tolist() == pytest.approx(expected, abs=2e-3)
+
+    def test_pixel_stride(self, camera):
+        """Across a patch on the x axis, the field grows by 2 sensor pixels per RGGB pixel."""
+        row = self.field(camera, [[0.5, 0.0]])[0, 15]
+        expected = 31 * 2 * camera.sensor.pixel_size / math.hypot(18.0, 12.0)
+        assert (row[-1] - row[0]).item() == pytest.approx(expected, rel=1e-3)
+

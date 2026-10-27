@@ -231,7 +231,8 @@ class Camera(Renderer):
         Args:
             data_dict (dict): Dictionary containing essential imaging parameters:
                 - "img": sRGB image (torch.Tensor), shape (B, 3, H, W), range [0, 1]
-                - "field_center": Field center coordinates (torch.Tensor), shape (B, 2), range [-1, 1]
+                - "field_center": Normalized sensor position of each image center (x right,
+                  y up), shape (B, 2), range [-1, 1] over the sensor's half-width / half-height
                 - "depth": Depth map (torch.Tensor), required for "psf_pixel" and "psf_patch_depth_interp"
                 - "lux" (optional): Scene illuminance [lux], shape (B,). Enables physical
                   capture: the scene mean is set by the lux level, and 3A picks the
@@ -439,17 +440,38 @@ class Camera(Renderer):
         if self.ri_map is None:
             return img
         B, _, H, W = img.shape
-        sensor_w, sensor_h = self.sensor.res
-        # Pixel centers in grid_sample coordinates: [-1, 1] over the full sensor, y down
-        x = (torch.arange(W, device=img.device, dtype=img.dtype) - (W - 1) / 2) * 2 / sensor_w
-        y = (torch.arange(H, device=img.device, dtype=img.dtype) - (H - 1) / 2) * 2 / sensor_h
-        grid = torch.stack(torch.meshgrid(x, y, indexing="xy"), dim=-1).expand(B, H, W, 2)
-        if field_center is not None:
-            flip_y = torch.tensor([1.0, -1.0], device=img.device, dtype=img.dtype)
-            grid = grid + (field_center.to(img) * flip_y).reshape(-1, 1, 1, 2)
+        # grid_sample coordinates: [-1, 1] over the full sensor, y down
+        flip_y = torch.tensor([1.0, -1.0], device=img.device, dtype=img.dtype)
+        grid = self.sensor_coords(B, H, W, field_center, device=img.device, dtype=img.dtype) * flip_y
         ri_map = self.ri_map.to(img).reshape(1, 1, *self.ri_map.shape[-2:]).expand(B, -1, -1, -1)
         ri = F.grid_sample(ri_map, grid, mode="bilinear", padding_mode="border", align_corners=True)
         return img * ri
+
+    def sensor_coords(self, B, H, W, field_center=None, stride=1, device=None, dtype=None):
+        """Normalized sensor position of each image pixel.
+
+        Args:
+            B (int): Batch size.
+            H (int): Image height [pixels].
+            W (int): Image width [pixels].
+            field_center (torch.Tensor or None): Normalized sensor position of each
+                image center, shape (B, 2). ``None`` centers the image on the sensor.
+            stride (int, optional): Sensor pixels per image pixel, e.g. 2 for packed
+                RGGB. Defaults to 1.
+            device: Output device.
+            dtype: Output dtype.
+
+        Returns:
+            torch.Tensor: Coordinates (x right, y up), range [-1, 1] over the
+                sensor's half-width / half-height, shape (B, H, W, 2).
+        """
+        sensor_w, sensor_h = self.sensor.res
+        x = (torch.arange(W, device=device, dtype=dtype) - (W - 1) / 2) * 2 * stride / sensor_w
+        y = -(torch.arange(H, device=device, dtype=dtype) - (H - 1) / 2) * 2 * stride / sensor_h
+        coords = torch.stack(torch.meshgrid(x, y, indexing="xy"), dim=-1).expand(B, H, W, 2)
+        if field_center is not None:
+            coords = coords + field_center.to(device=device, dtype=dtype).reshape(-1, 1, 1, 2)
+        return coords
 
     @staticmethod
     def output_channels(output_type):
@@ -489,7 +511,9 @@ class Camera(Renderer):
                 - ``"rggbi"``: ``"iso"`` (B,); optional ``"iso_scale"`` (default 1000,
                   used by the linear ISO encoding).
                 - ``"rggbif"``: ``"iso"`` (B,), ``"field_center"`` (B, 2); optional ``"iso_scale"``.
-            output_type (str): One of ``"rgb"``, ``"rggbi"``, ``"rggbif"``.
+            output_type (str): One of ``"rgb"``, ``"rggbi"``, ``"rggbif"``. The field
+                channel of ``"rggbif"`` is each pixel's radial image height divided
+                by the sensor half-diagonal: 0 on axis, 1 at the corners.
 
         Returns:
             tuple: ``(data_lq, data_gt)``.
@@ -520,28 +544,13 @@ class Camera(Renderer):
             return torch.cat([rggb_lq, iso_channel], dim=1), rggb_gt
 
         if output_type == "rggbif":
-            pixel_size = sensor.pixel_size
-            field_channels = []
-            for b in range(B):
-                field_center = data_dict["field_center"][b, ...]
-                # After shuffling to rggb, the pixel stride is 2 * pixel_size.
-                grid_x, grid_y = torch.meshgrid(
-                    torch.linspace(
-                        field_center[0] - W * pixel_size,
-                        field_center[0] + W * pixel_size,
-                        W,
-                        device=device,
-                    ),
-                    torch.linspace(
-                        field_center[1] + H * pixel_size,
-                        field_center[1] - H * pixel_size,
-                        H,
-                        device=device,
-                    ),
-                    indexing="xy",
-                )
-                field_channels.append(torch.sqrt(grid_x**2 + grid_y**2).unsqueeze(0))
-            field_channel = torch.cat(field_channels, dim=0).unsqueeze(1)
-            return torch.cat([rggb_lq, iso_channel, field_channel], dim=1), rggb_gt
+            # Radial image height of each RGGB pixel (2 sensor pixels per step), on the
+            # physical sensor, normalized by the half-diagonal
+            xy = self.sensor_coords(
+                B, H, W, data_dict["field_center"], stride=2, device=device, dtype=rggb_lq.dtype
+            )
+            half_w, half_h = sensor.size[0] / 2, sensor.size[1] / 2
+            radius = torch.hypot(xy[..., 0] * half_w, xy[..., 1] * half_h) / math.hypot(half_w, half_h)
+            return torch.cat([rggb_lq, iso_channel, radius.unsqueeze(1)], dim=1), rggb_gt
 
         raise NotImplementedError(f"Invalid output type: {output_type}")
