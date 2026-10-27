@@ -5,6 +5,14 @@ seed: 42
 camera:
   lens_file: "./datasets/lenses/camera/rf50mm_f1.8.json"
   sensor_file: "./datasets/sensors/canon_r6.json"
+  # Physical capture, used when the datasets set lux
+  scene_key: 0.18           # mean scene reflectance; the scene mean becomes scene_key * lux / pi
+  lens_transmittance: 0.9
+  ae:                       # auto exposure: program mode unless iso / exposure_time overrides are set
+    target: 0.113           # mean green raw signal, fraction of full scale
+    exposure_time_range: [0.000125, 0.0333]  # [s], 1/8000 to 1/30 (handheld)
+    iso_range: [100, 25600]
+  iso_encoding: linear      # network ISO channel: linear (iso / 1000) or log2 (log2(iso / 100) / 8)
 
 network:
   name: NAFNet
@@ -29,9 +37,17 @@ train_set:
   res: [512, 512]
   batch_size: 8
   num_workers: 3
+  iso_range: [100, 400]   # legacy mode (lux: null): sampled ISO, high exclusive
+  lux: null               # scene illuminance [lux]; e.g. 100 enables physical capture with auto exposure
+  iso: null               # physical mode override: fixed ISO (ISO priority)
+  exposure_time: null     # physical mode override: fixed exposure time [s] (shutter priority)
 
 eval_set:
   dataset: "./datasets/DIV2K_valid_HR"
   res: [512, 512]
   batch_size: 1
   num_workers: 3
+  iso_range: [100, 400]   # legacy mode (lux: null): sampled ISO, high exclusive
+  lux: null               # scene illuminance [lux]; e.g. 100 enables physical capture with auto exposure
+  iso: null               # physical mode override: fixed ISO (ISO priority)
+  exposure_time: null     # physical mode override: fixed exposure time [s] (shutter priority)

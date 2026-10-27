@@ -57,6 +57,7 @@ class RGBSensor(Sensor):
         red_response=None,
         green_response=None,
         blue_response=None,
+        exposure_calib=1.0,
     ):
         """Initialize an RGB sensor with a physics-based noise model and invertible ISP.
 
@@ -77,8 +78,9 @@ class RGBSensor(Sensor):
             red_response (list): Red channel spectral response.
             green_response (list): Green channel spectral response.
             blue_response (list): Blue channel spectral response.
+            exposure_calib (float): Exposure calibration multiplier. Default 1.0.
         """
-        super().__init__(size=size, res=res)
+        super().__init__(size=size, res=res, exposure_calib=exposure_calib)
 
         self.bit = bit
         self.nbit_max = 2**bit - 1
@@ -139,6 +141,7 @@ class RGBSensor(Sensor):
             red_response=config.get("red_spectral_response", None),
             green_response=config.get("green_spectral_response", None),
             blue_response=config.get("blue_spectral_response", None),
+            exposure_calib=config.get("exposure_calib", 1.0),
         )
 
     def to(self, device):
@@ -225,11 +228,12 @@ class RGBSensor(Sensor):
 
         return image
 
-    def linrgb2raw(self, img_linrgb):
+    def linrgb2raw(self, img_linrgb, quantize=True):
         """Convert linear RGB image to raw Bayer space.
 
         Args:
             img_linrgb: Tensor of shape (B, 3, H, W), range [0, 1]
+            quantize: Round to integer DN. Defaults to True.
 
         Returns:
             bayer_nbit: Tensor of shape (B, 1, H, W), range [~black_level, 2**bit - 1]
@@ -239,7 +243,8 @@ class RGBSensor(Sensor):
 
         bayer_float = self.isp.demosaic.reverse(img_linrgb)
         bayer_nbit = bayer_float * (2**bit - 1 - black_level) + black_level
-        bayer_nbit = torch.round(bayer_nbit)
+        if quantize:
+            bayer_nbit = torch.round(bayer_nbit)
         return bayer_nbit
 
     def simu_noise(self, img_raw, iso):
@@ -247,7 +252,7 @@ class RGBSensor(Sensor):
 
         Args:
             img_raw: N-bit clean image, (B, C, H, W), range [0, 2**bit - 1]
-            iso: (B,), range [0, 800]
+            iso: (B,)
 
         Returns:
             img_raw_noise: N-bit noisy image, (B, C, H, W), range [0, 2**bit - 1]
@@ -268,9 +273,8 @@ class RGBSensor(Sensor):
             + self.shotnoise_std_beta,
             0.0,
         )
-        if (iso > 800).any():
-            raise ValueError(f"Currently noise model only works for low ISO <= 800, got {iso}")
-        gain_analog = 1.0  # we only measured analog gain = 1.0
+        # Noise was measured at analog gain 1.0; high ISO extrapolates as digital gain.
+        gain_analog = 1.0
         gain_digit = (iso / self.iso_base).view(-1, 1, 1, 1)
         noise_std = torch.sqrt(
             shotnoise_std**2 * gain_digit * gain_analog

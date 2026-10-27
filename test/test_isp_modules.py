@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 from end2end_imaging.sensor.isp_modules.gamma_correction import GammaCorrection
+from end2end_imaging.sensor.isp_modules.white_balance import AutoWhiteBalance
 from end2end_imaging.sensor.isp_modules.isp import OpenISP
 
 
@@ -46,3 +47,25 @@ class TestGammaCorrectionAugmentationReset:
         gamma.sample_augmentation()
         gamma.reset_augmentation()
         assert torch.allclose(gamma.gamma_param, original)
+
+
+class TestAutoWhiteBalance:
+    """Test AWB Bayer-pattern handling and augmentation reset."""
+
+    def test_gray_world_bayer_bggr(self):
+        """Gray world on a BGGR mosaic equalizes channels and reports the gains."""
+        bayer = torch.zeros(1, 1, 4, 4)
+        bayer[..., 0::2, 0::2] = 0.2  # B
+        bayer[..., 0::2, 1::2] = 0.5  # G
+        bayer[..., 1::2, 0::2] = 0.5  # G
+        bayer[..., 1::2, 1::2] = 0.25  # R
+        awb = AutoWhiteBalance(awb_method="gray_world", bayer_pattern="bggr")
+        out = awb(bayer)
+        assert torch.allclose(out, torch.full_like(out, 0.5), atol=1e-4)
+        assert torch.allclose(awb.last_gains, torch.tensor([[2.0, 1.0, 2.5]]), atol=1e-4)
+
+    def test_reset_before_sample(self):
+        """reset_augmentation before sample_augmentation is a no-op."""
+        awb = AutoWhiteBalance(awb_method="manual", white_balance=(2.0, 1.0, 1.8))
+        awb.reset_augmentation()
+        assert torch.allclose(awb.white_balance, torch.tensor([2.0, 1.0, 1.8]))

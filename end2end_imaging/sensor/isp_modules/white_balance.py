@@ -5,20 +5,30 @@ import random
 import torch
 import torch.nn as nn
 
+from .demosaic import Demosaic
+
 
 class AutoWhiteBalance(nn.Module):
-    """Auto white balance (AWB)."""
+    """Auto white balance (AWB).
 
-    def __init__(self, awb_method="gray_world", white_balance=(2.0, 1.0, 1.8)):
+    ``reverse()`` always inverts the calibrated ``white_balance`` gains (used to
+    unprocess images). Gains estimated by ``gray_world`` are stored in
+    ``last_gains`` for inspection.
+    """
+
+    def __init__(self, awb_method="gray_world", white_balance=(2.0, 1.0, 1.8), bayer_pattern="rggb"):
         """Initialize auto white balance.
 
         Args:
             awb_method: AWB method, "gray_world" or "manual".
             white_balance: RGB white balance for manual AWB, shape [3].
+            bayer_pattern: Bayer pattern for Bayer input, one of "rggb", "bggr", "grbg", "gbrg".
         """
         super().__init__()
         self.awb_method = awb_method
+        self.bayer_pattern = bayer_pattern.lower()
         self.register_buffer('white_balance', torch.tensor(white_balance))
+        self.last_gains = None
 
     def sample_augmentation(self):
         """Sample augmentation for synthetic data generation.
@@ -31,8 +41,12 @@ class AutoWhiteBalance(nn.Module):
         self.white_balance = self.white_balance_org + torch.randn_like(self.white_balance_org) * 0.1
 
     def reset_augmentation(self):
-        """Reset augmentation for evaluation by restoring the original gains."""
-        self.white_balance = self.white_balance_org
+        """Reset augmentation for evaluation by restoring the original gains.
+
+        No-op if no augmentation has been sampled yet.
+        """
+        if hasattr(self, "white_balance_org"):
+            self.white_balance = self.white_balance_org
 
     def apply_awb_bayer(self, bayer):
         """Apply white balance to Bayer pattern image.
@@ -48,15 +62,13 @@ class AutoWhiteBalance(nn.Module):
         """
         B, _, H, W = bayer.shape
 
-        # Create masks for R, G, B pixels (assuming RGGB pattern)
-        r_mask = torch.zeros((H, W), device=bayer.device)
-        g_mask = torch.zeros((H, W), device=bayer.device)
-        b_mask = torch.zeros((H, W), device=bayer.device)
-
-        r_mask[0::2, 0::2] = 1  # R at top-left
-        g_mask[0::2, 1::2] = 1  # G at top-right
-        g_mask[1::2, 0::2] = 1  # G at bottom-left
-        b_mask[1::2, 1::2] = 1  # B at bottom-right
+        # Create masks for R, G, B pixels from the Bayer pattern
+        offsets = Demosaic._BAYER_OFFSETS[self.bayer_pattern]
+        masks = torch.zeros((3, H, W), device=bayer.device)
+        for c, name in ((0, "r"), (1, "gr"), (1, "gb"), (2, "b")):
+            r0, c0 = offsets[name]
+            masks[c, r0::2, c0::2] = 1
+        r_mask, g_mask, b_mask = masks
 
         # Apply masks to extract color channels
         r = bayer * r_mask.view(1, 1, H, W)
@@ -73,6 +85,7 @@ class AutoWhiteBalance(nn.Module):
             g_gain = torch.ones_like(g_avg)
             r_gain = g_avg / (r_avg + 1e-6)
             b_gain = g_avg / (b_avg + 1e-6)
+            self.last_gains = torch.cat([r_gain, g_gain, b_gain], dim=1).detach()  # (B, 3)
 
             # Apply gains
             bayer_wb = bayer.clone()
@@ -114,6 +127,7 @@ class AutoWhiteBalance(nn.Module):
             # Calculate gains to make averages equal
             g_avg = rgb_avg[:, 1:2, :, :]
             gains = g_avg / (rgb_avg + 1e-6)
+            self.last_gains = gains.flatten(1).detach()  # (B, 3)
 
             # Apply gains
             rgb_wb = rgb * gains
@@ -142,7 +156,7 @@ class AutoWhiteBalance(nn.Module):
             return self.apply_awb_rgb(input_tensor)
 
     def reverse(self, img):
-        """Inverse auto white balance (differentiable).
+        """Inverse white balance with the calibrated ``white_balance`` gains (differentiable).
         
         Args:
             img: Input tensor of shape [3, H, W] or [B, 3, H, W].

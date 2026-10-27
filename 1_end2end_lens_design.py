@@ -21,7 +21,6 @@ from torchvision.utils import save_image
 from PIL import Image
 from tqdm import tqdm
 
-import wandb
 from end2end_imaging import GeoLens
 from end2end_imaging.network import NAFNet
 from end2end_imaging.network.dataset import ImageDataset
@@ -57,8 +56,6 @@ def config():
     # ==> Log
     set_logger(result_dir)
     logging.info(f"EXP: {args['EXP_NAME']}")
-    if not args["DEBUG"]:
-        raise Exception("Add your wandb logging config here.")
 
     # ==> Device
     if torch.cuda.is_available():
@@ -166,9 +163,6 @@ def end2end_train(lens: GeoLens, net, args):
             lens_optim.step()
             net_sche.step()
             lens_sche.step()
-
-            if not args["DEBUG"]:
-                wandb.log({"loss_class": L_rec.detach().item()})
 
         logging.info(f"Epoch{epoch + 1} finishs.")
 

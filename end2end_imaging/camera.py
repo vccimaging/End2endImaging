@@ -6,7 +6,10 @@
 
 """Camera contains a lens and a sensor, working as an image simulator in an end-to-end computational imaging pipeline."""
 
+import math
+
 import torch
+import torch.nn.functional as F
 
 
 # ===========================================
@@ -80,18 +83,33 @@ class Renderer:
 class Camera(Renderer):
     """End-to-end camera model coupling an optical lens with an image sensor.
 
-    Simulates the full image-capture pipeline used in computational imaging
-    research:
+    Simulates the image-capture pipeline as separate stages:
 
-    1. **Unprocess**: convert input sRGB to linear RGB via the invertible ISP.
-    2. **Lens simulation**: convolve with the lens PSF (or ray-trace) to
-       produce a degraded linear-RGB image at the sensor plane.
-    3. **Sensor simulation**: add shot + read noise, apply the ISP forward
-       pipeline (Bayer mosaic, demosaicing, gamma) to yield an sRGB output.
+    1. **Scene**: unprocess sRGB to linear camera RGB. With a lux level, scale
+       it to scene luminance [cd/m^2].
+    2. **Optics**: PSF blur and relative illumination; with a lux level, lens
+       throughput gives sensor-plane illuminance [lux].
+    3. **3A**: auto exposure picks exposure time and ISO; white balance uses
+       the gains removed by unprocess; focus is set on the lens.
+    4. **Sensor**: exposure, saturation, Bayer sampling, noise, ADC.
+    5. **Pack**: network inputs and targets, or the ISP to sRGB.
+
+    Without a lux level (legacy mode), the linear image maps directly to the
+    full raw range and ISO only sets the noise level.
 
     Attributes:
         lens: Optical lens object (``GeoLens``, ``HybridLens``, etc.).
         sensor: Image sensor object (``RGBSensor``, ``MonoSensor``, etc.).
+        ri_map (torch.Tensor or None): Relative illumination map, shape (h, w),
+            applied to the lens-rendered image. It spans the full sensor:
+            ``ri_map[0, 0]`` is the top-left corner and ``ri_map[-1, -1]`` the
+            bottom-right. ``None`` (default) disables it. For a GeoLens,
+            ``ri = camera.lens.vignetting(); camera.ri_map = ri / ri.max()``
+            gives mechanical vignetting.
+        scene_key (float): Mean scene reflectance used to scale the scene to a lux level.
+        lens_transmittance (float): Lens transmittance T.
+        ae (AutoExposure): Auto exposure controller.
+        iso_encoding (str): Network ISO channel encoding, "linear" or "log2".
     """
 
     def __init__(
@@ -101,6 +119,10 @@ class Camera(Renderer):
         lens_type="geolens",
         sensor_type="rgb",
         device=None,
+        scene_key=0.18,
+        lens_transmittance=0.9,
+        ae=None,
+        iso_encoding="linear",
     ):
         """Initialize a camera from lens and sensor configuration files.
 
@@ -116,10 +138,21 @@ class Camera(Renderer):
                 ``"rgb"`` (default), ``"mono"``, ``"event"``.
             device (str or None, optional): Compute device.  Defaults to
                 ``None`` (auto-selects GPU if available).
+            scene_key (float, optional): Mean scene reflectance. With a lux level,
+                the scene's green mean becomes ``scene_key * lux / pi`` [cd/m^2].
+                Defaults to 0.18.
+            lens_transmittance (float, optional): Lens transmittance. Defaults to 0.9.
+            ae (dict or None, optional): Keyword arguments for
+                [`AutoExposure`][end2end_imaging.sensor.auto_exposure.AutoExposure]
+                (``target``, ``exposure_time_range``, ``iso_range``). Defaults to None.
+            iso_encoding (str, optional): Network ISO channel, ``"linear"``
+                (``iso / iso_scale``) or ``"log2"`` (``log2(iso / 100) / 8``, 0 at
+                ISO 100 and 1 at ISO 25600). Defaults to ``"linear"``.
 
         Raises:
             NotImplementedError: If *lens_type* or *sensor_type* is not
                 recognised.
+            ValueError: If *iso_encoding* is not recognised.
 
         Example:
             >>> cam = Camera(
@@ -171,6 +204,19 @@ class Camera(Renderer):
             raise NotImplementedError(f"Unsupported lens type: {lens_type}")
         self.lens.set_sensor(sensor_res=sensor_res, sensor_size=sensor_size)
 
+        # Relative illumination slot, see `apply_relative_illumination`
+        self.ri_map = None
+
+        # Physical capture and 3A
+        from end2end_imaging.sensor.auto_exposure import AutoExposure
+
+        self.scene_key = scene_key
+        self.lens_transmittance = lens_transmittance
+        self.ae = AutoExposure(**(ae or {}))
+        if iso_encoding not in ("linear", "log2"):
+            raise ValueError(f"Unknown iso_encoding: {iso_encoding}")
+        self.iso_encoding = iso_encoding
+
     def __call__(self, data_dict):
         """Alias for ``render()``."""
         return self.render(data_dict)
@@ -185,9 +231,18 @@ class Camera(Renderer):
         Args:
             data_dict (dict): Dictionary containing essential imaging parameters:
                 - "img": sRGB image (torch.Tensor), shape (B, 3, H, W), range [0, 1]
-                - "iso": ISO value (int), shape (B,)
-                - "field_center": Field center coordinates (torch.Tensor), shape (B, 2), range [-1, 1]
+                - "field_center": Normalized sensor position of each image center (x right,
+                  y up), shape (B, 2), range [-1, 1] over the sensor's half-width / half-height
                 - "depth": Depth map (torch.Tensor), required for "psf_pixel" and "psf_patch_depth_interp"
+                - "lux" (optional): Scene illuminance [lux], shape (B,). Enables physical
+                  capture: the scene mean is set by the lux level, and 3A picks the
+                  capture settings. Without it, legacy mode.
+                - "iso": ISO, shape (B,). Required in legacy mode. With "lux", an
+                  optional override; auto exposure picks it otherwise.
+                - "exposure_time" (optional): Exposure time [s], shape (B,). With "lux",
+                  an optional override. Settings picked by 3A ("exposure_time", "iso",
+                  "wb_gains") are written back to data_dict.
+                - "fnum" (optional): F-number override. Defaults to ``lens.fnum``.
             render_mode (str): Rendering method for lens aberration simulation. Options:
                 - "psf_patch": Per-patch PSF convolution (default)
                 - "psf_map": Spatially-varying PSF map convolution
@@ -207,23 +262,23 @@ class Camera(Renderer):
             [3] "Efficient Depth- and Spatially-Varying Image Simulation for Defocus Deblur", ICCV Workshop 2025.
         """
         data_dict = self.move_to_device(data_dict)
-        img = data_dict["img"]
-        iso = data_dict["iso"]
-
-        # -----------------------------------------------
-        # Step 1: Unprocess from sRGB to linear RGB space
-        # -----------------------------------------------
         sensor = self.sensor
-        img_linrgb = sensor.unprocess(img)  # (B, 3, H, W), [0, 1]
+        physical = "lux" in data_dict
 
         # -----------------------------------------------
-        # Step 2: Lens aberration simulation in linear RGB space
+        # Step 1: Scene. sRGB -> linear camera RGB; with lux, luminance [cd/m^2]
+        # -----------------------------------------------
+        scene = self.scene(data_dict["img"], data_dict.get("lux"))
+
+        # -----------------------------------------------
+        # Step 2: Optics. PSF and relative illumination on the degraded image;
+        # with lux, lens throughput gives sensor-plane illuminance [lux]
         # -----------------------------------------------
         if render_mode == "psf_patch":
             # Each image in the batch can have a different PSF
             img_lq_ls = []
-            for b in range(img_linrgb.shape[0]):
-                img_b = img_linrgb[b, ...].unsqueeze(0)
+            for b in range(scene.shape[0]):
+                img_b = scene[b, ...].unsqueeze(0)
                 patch_center = data_dict["field_center"][b, ...]
                 img_lq_b = self.lens.render(
                     img_b, method="psf_patch", patch_center=patch_center
@@ -232,22 +287,22 @@ class Camera(Renderer):
             img_lq = torch.cat(img_lq_ls, dim=0)
 
         elif render_mode == "psf_map":
-            img_lq = self.lens.render(img_linrgb, method="psf_map")
+            img_lq = self.lens.render(scene, method="psf_map")
 
         elif render_mode == "psf_pixel":
             img_lq = self.lens.render(
-                img_linrgb, method="psf_pixel", **data_dict
+                scene, method="psf_pixel", **data_dict
             )
 
         elif render_mode == "ray_tracing":
             img_lq = self.lens.render(
-                img_linrgb, method="ray_tracing", **data_dict
+                scene, method="ray_tracing", **data_dict
             )
 
         elif render_mode == "psf_patch_depth_interp":
             img_lq_ls = []
-            for b in range(img_linrgb.shape[0]):
-                img_b = img_linrgb[b, ...].unsqueeze(0)
+            for b in range(scene.shape[0]):
+                img_b = scene[b, ...].unsqueeze(0)
                 patch_center = data_dict["field_center"][b, ...]  # shape (2,), as render_rgbd expects
                 depth = data_dict["depth"][b, ...].unsqueeze(0)
                 img_lq_b = self.lens.render_rgbd(
@@ -259,18 +314,35 @@ class Camera(Renderer):
         else:
             raise NotImplementedError(f"Invalid render mode: {render_mode}")
 
-        # -----------------------------------------------
-        # Step 3: Convert linear RGB to Bayer space
-        # -----------------------------------------------
-        bayer_gt = sensor.linrgb2raw(img_linrgb)  # (B, 1, H, W), [0, 2**bit - 1]
-        bayer_lq = sensor.linrgb2raw(img_lq)  # (B, 1, H, W), [0, 2**bit - 1]
+        patch_modes = ("psf_patch", "psf_patch_depth_interp")
+        field_center = data_dict["field_center"] if render_mode in patch_modes else None
+        img_lq = self.apply_relative_illumination(img_lq, field_center)
+        img_gt = scene  # ideal optics: no PSF, no relative illumination
+        if physical:
+            throughput = self.lens_throughput(data_dict.get("fnum"))
+            throughput = torch.as_tensor(throughput, dtype=scene.dtype, device=scene.device)
+            img_lq = img_lq * throughput.reshape(-1, 1, 1, 1)
+            img_gt = img_gt * throughput.reshape(-1, 1, 1, 1)
 
         # -----------------------------------------------
-        # Step 4: Simulate sensor noise
+        # Step 3: 3A. Capture settings from the ideal-optics illuminance, so
+        # metering matches the on-axis ISO 12232 calibration
         # -----------------------------------------------
-        bayer_lq = sensor.simu_noise(
-            bayer_lq, iso
-        )  # (B, 1, H, W), [black_level, 2**bit - 1]
+        if physical:
+            self.three_a(img_gt, data_dict)
+        iso = data_dict["iso"]
+
+        # -----------------------------------------------
+        # Step 4: Sensor. Raw Bayer capture; the ground truth is noise-free
+        # -----------------------------------------------
+        if physical:
+            exposure_time = data_dict["exposure_time"]
+            bayer_lq = sensor.capture(img_lq, exposure_time, iso)
+            bayer_gt = sensor.capture(img_gt, exposure_time, iso, noise=False)
+        else:
+            # Legacy: linear [0, 1] maps to the full raw range
+            bayer_gt = sensor.linrgb2raw(img_gt)  # (B, 1, H, W), [0, 2**bit - 1]
+            bayer_lq = sensor.simu_noise(sensor.linrgb2raw(img_lq), iso)
 
         # -----------------------------------------------
         # Step 5: Pack output for network training
@@ -282,6 +354,124 @@ class Camera(Renderer):
             output_type=output_type,
         )
         return data_lq, data_gt
+
+    def scene(self, img, lux=None):
+        """Scene stage: sRGB -> linear camera RGB, optionally scaled to a lux level.
+
+        With ``lux``, the image is rescaled so its green-channel mean equals the
+        luminance of an average scene, ``scene_key * lux / pi`` [cd/m^2]. Only the
+        lux level sets scene brightness; the source photo's own exposure is dropped.
+
+        Args:
+            img (torch.Tensor): sRGB image, shape (B, 3, H, W), range [0, 1].
+            lux (float or torch.Tensor, optional): Scene illuminance [lux], scalar
+                or (B,). None keeps the relative linear image.
+
+        Returns:
+            torch.Tensor: Linear camera RGB, or luminance [cd/m^2] with ``lux``,
+                shape (B, C, H, W).
+        """
+        scene = self.sensor.unprocess(img)
+        if lux is None:
+            return scene
+        lux = torch.as_tensor(lux, dtype=scene.dtype, device=scene.device).reshape(-1, 1, 1, 1)
+        green = scene[:, 1:2] if scene.shape[1] == 3 else scene
+        mean = green.mean(dim=(1, 2, 3), keepdim=True).clamp_min(1e-8)
+        return scene / mean * (self.scene_key * lux / math.pi)
+
+    def lens_throughput(self, fnum=None):
+        """Optics: sensor-plane illuminance per scene luminance, ``pi * T / (4 N^2)``.
+
+        On-axis camera equation; off-axis falloff is the relative illumination map.
+
+        Args:
+            fnum (float or torch.Tensor, optional): F-number override, scalar or (B,).
+                Defaults to ``lens.fnum``.
+
+        Returns:
+            Throughput [lux / (cd/m^2)], scalar or (B,).
+
+        Raises:
+            ValueError: If no F-number is given and the lens has none.
+        """
+        fnum = getattr(self.lens, "fnum", None) if fnum is None else fnum
+        if fnum is None:
+            raise ValueError("Lens has no fnum; pass data_dict['fnum'].")
+        return math.pi * self.lens_transmittance / (4 * fnum**2)
+
+    def three_a(self, irradiance, data_dict):
+        """3A: choose the capture settings and record them in ``data_dict``.
+
+        - AE: exposure time and ISO. Overrides in ``data_dict`` select the mode,
+          see [`AutoExposure`][end2end_imaging.sensor.auto_exposure.AutoExposure].
+        - AWB: oracle gains, the white balance that ``unprocess`` removed.
+        - AF: not modeled here; focus is set on the lens (``lens.refocus``).
+
+        Args:
+            irradiance (torch.Tensor): Sensor-plane illuminance [lux], shape (B, C, H, W).
+            data_dict (dict): Updated in place with "exposure_time", "iso" and,
+                for sensors with white balance, "wb_gains" (B, 3).
+        """
+        data_dict["exposure_time"], data_dict["iso"] = self.ae(
+            irradiance,
+            self.sensor.exposure_gain(1.0, 1.0),
+            exposure_time=data_dict.get("exposure_time"),
+            iso=data_dict.get("iso"),
+        )
+        awb = getattr(self.sensor.isp, "awb", None)
+        if awb is not None:
+            data_dict["wb_gains"] = awb.white_balance.expand(irradiance.shape[0], 3)
+
+    def apply_relative_illumination(self, img, field_center=None):
+        """Scale a lens-rendered image by the relative illumination map ``ri_map``.
+
+        Samples ``ri_map`` at each pixel's position on the sensor. The image is
+        assumed to be at sensor pixel pitch.
+
+        Args:
+            img (torch.Tensor): Rendered image, shape (B, C, H, W).
+            field_center (torch.Tensor or None): Normalized sensor position of each
+                image center (x right, y up, range [-1, 1]), shape (B, 2). ``None``
+                means the image covers the full sensor.
+
+        Returns:
+            torch.Tensor: Image with relative illumination applied, shape (B, C, H, W).
+        """
+        if self.ri_map is None:
+            return img
+        B, _, H, W = img.shape
+        # grid_sample coordinates: [-1, 1] over the full sensor, y down
+        flip_y = torch.tensor([1.0, -1.0], device=img.device, dtype=img.dtype)
+        grid = self.sensor_coords(B, H, W, field_center, device=img.device, dtype=img.dtype) * flip_y
+        ri_map = self.ri_map.to(img).reshape(1, 1, *self.ri_map.shape[-2:]).expand(B, -1, -1, -1)
+        ri = F.grid_sample(ri_map, grid, mode="bilinear", padding_mode="border", align_corners=True)
+        return img * ri
+
+    def sensor_coords(self, B, H, W, field_center=None, stride=1, device=None, dtype=None):
+        """Normalized sensor position of each image pixel.
+
+        Args:
+            B (int): Batch size.
+            H (int): Image height [pixels].
+            W (int): Image width [pixels].
+            field_center (torch.Tensor or None): Normalized sensor position of each
+                image center, shape (B, 2). ``None`` centers the image on the sensor.
+            stride (int, optional): Sensor pixels per image pixel, e.g. 2 for packed
+                RGGB. Defaults to 1.
+            device: Output device.
+            dtype: Output dtype.
+
+        Returns:
+            torch.Tensor: Coordinates (x right, y up), range [-1, 1] over the
+                sensor's half-width / half-height, shape (B, H, W, 2).
+        """
+        sensor_w, sensor_h = self.sensor.res
+        x = (torch.arange(W, device=device, dtype=dtype) - (W - 1) / 2) * 2 * stride / sensor_w
+        y = -(torch.arange(H, device=device, dtype=dtype) - (H - 1) / 2) * 2 * stride / sensor_h
+        coords = torch.stack(torch.meshgrid(x, y, indexing="xy"), dim=-1).expand(B, H, W, 2)
+        if field_center is not None:
+            coords = coords + field_center.to(device=device, dtype=dtype).reshape(-1, 1, 1, 2)
+        return coords
 
     @staticmethod
     def output_channels(output_type):
@@ -318,9 +508,12 @@ class Camera(Renderer):
                 range ``[~black_level, 2**bit - 1]``.
             data_dict (dict): Per-sample metadata. Required keys by ``output_type``:
                 - ``"rgb"``: none.
-                - ``"rggbi"``: ``"iso"`` (B,); optional ``"iso_scale"`` (default 1000).
+                - ``"rggbi"``: ``"iso"`` (B,); optional ``"iso_scale"`` (default 1000,
+                  used by the linear ISO encoding).
                 - ``"rggbif"``: ``"iso"`` (B,), ``"field_center"`` (B, 2); optional ``"iso_scale"``.
-            output_type (str): One of ``"rgb"``, ``"rggbi"``, ``"rggbif"``.
+            output_type (str): One of ``"rgb"``, ``"rggbi"``, ``"rggbif"``. The field
+                channel of ``"rggbif"`` is each pixel's radial image height divided
+                by the sensor half-diagonal: 0 on axis, 1 at the corners.
 
         Returns:
             tuple: ``(data_lq, data_gt)``.
@@ -337,39 +530,27 @@ class Camera(Renderer):
             return rgb_lq, rgb_gt
 
         iso = data_dict["iso"]
-        iso_scale = data_dict.get("iso_scale", 1000)
+        if self.iso_encoding == "log2":
+            iso_value = torch.log2(iso / 100) / 8  # ISO 100 -> 0, ISO 25600 -> 1
+        else:
+            iso_value = iso / data_dict.get("iso_scale", 1000)
 
         rggb_gt = sensor.bayer2rggb(bayer_gt)  # (B, 4, H/2, W/2), [0, 1]
         rggb_lq = sensor.bayer2rggb(bayer_lq)  # (B, 4, H/2, W/2), [0, 1]
         B, _, H, W = rggb_lq.shape
-        iso_channel = (iso / iso_scale).view(-1, 1, 1, 1).repeat(1, 1, H, W)
+        iso_channel = iso_value.view(-1, 1, 1, 1).repeat(1, 1, H, W)
 
         if output_type == "rggbi":
             return torch.cat([rggb_lq, iso_channel], dim=1), rggb_gt
 
         if output_type == "rggbif":
-            pixel_size = sensor.pixel_size
-            field_channels = []
-            for b in range(B):
-                field_center = data_dict["field_center"][b, ...]
-                # After shuffling to rggb, the pixel stride is 2 * pixel_size.
-                grid_x, grid_y = torch.meshgrid(
-                    torch.linspace(
-                        field_center[0] - W * pixel_size,
-                        field_center[0] + W * pixel_size,
-                        W,
-                        device=device,
-                    ),
-                    torch.linspace(
-                        field_center[1] + H * pixel_size,
-                        field_center[1] - H * pixel_size,
-                        H,
-                        device=device,
-                    ),
-                    indexing="xy",
-                )
-                field_channels.append(torch.sqrt(grid_x**2 + grid_y**2).unsqueeze(0))
-            field_channel = torch.cat(field_channels, dim=0).unsqueeze(1)
-            return torch.cat([rggb_lq, iso_channel, field_channel], dim=1), rggb_gt
+            # Radial image height of each RGGB pixel (2 sensor pixels per step), on the
+            # physical sensor, normalized by the half-diagonal
+            xy = self.sensor_coords(
+                B, H, W, data_dict["field_center"], stride=2, device=device, dtype=rggb_lq.dtype
+            )
+            half_w, half_h = sensor.size[0] / 2, sensor.size[1] / 2
+            radius = torch.hypot(xy[..., 0] * half_w, xy[..., 1] * half_h) / math.hypot(half_w, half_h)
+            return torch.cat([rggb_lq, iso_channel, radius.unsqueeze(1)], dim=1), rggb_gt
 
         raise NotImplementedError(f"Invalid output type: {output_type}")

@@ -28,6 +28,7 @@ class MonoSensor(Sensor):
         iso_base=100,
         wavelengths=None,
         spectral_response=None,
+        exposure_calib=1.0,
     ):
         """Initialize a monochrome sensor.
 
@@ -42,8 +43,9 @@ class MonoSensor(Sensor):
             iso_base (int): Base ISO value. Default 100.
             wavelengths (list, optional): Wavelengths for spectral response.
             spectral_response (list, optional): Spectral response values.
+            exposure_calib (float): Exposure calibration multiplier. Default 1.0.
         """
-        super().__init__(size=size, res=res)
+        super().__init__(size=size, res=res, exposure_calib=exposure_calib)
 
         self.bit = bit
         self.nbit_max = 2**bit - 1
@@ -94,6 +96,7 @@ class MonoSensor(Sensor):
             shot_noise_std_beta=config.get("shot_noise_std_beta", 0.0),
             wavelengths=wavelengths,
             spectral_response=spectral_response,
+            exposure_calib=config.get("exposure_calib", 1.0),
         )
 
     def to(self, device):
@@ -146,13 +149,14 @@ class MonoSensor(Sensor):
         img_linear = self.isp[1].reverse(img)
         return img_linear
 
-    def linrgb2raw(self, img_linear):
+    def linrgb2raw(self, img_linear, quantize=True):
         """Convert linear image to n-bit raw digital number.
 
         Applies spectral response (RGB to Mono) and quantization.
 
         Args:
             img_linear: Tensor of shape (B, C, H, W), range [0, 1].
+            quantize: Round to integer DN. Defaults to True.
 
         Returns:
             img_nbit: Tensor of shape (B, 1, H, W), range [~black_level, 2**bit - 1].
@@ -164,7 +168,8 @@ class MonoSensor(Sensor):
         img_nbit = img_mono * (self.nbit_max - self.black_level) + self.black_level
 
         # 3. Quantize
-        img_nbit = torch.round(img_nbit)
+        if quantize:
+            img_nbit = torch.round(img_nbit)
         return img_nbit
 
     def simu_noise(self, img_raw, iso):
@@ -172,14 +177,10 @@ class MonoSensor(Sensor):
 
         Args:
             img_raw: N-bit clean image, (B, C, H, W), range [0, 2**bit - 1]
-            iso: (B,), range [0, 800]
+            iso: (B,)
 
         Returns:
             img_raw_noisy: N-bit noisy image, (B, C, H, W), range [0, 2**bit - 1]
-
-        Raises:
-            ValueError: If any ISO value exceeds 800, since the noise model is
-                only calibrated for low ISO (<= 800).
 
         Reference:
             [1] "Unprocessing Images for Learned Raw Denoising."
@@ -197,9 +198,8 @@ class MonoSensor(Sensor):
             + self.shotnoise_std_beta,
             0.0,
         )
-        if (iso > 800).any():
-            raise ValueError(f"Currently noise model only works for low ISO <= 800, got {iso}")
-        gain_analog = 1.0  # we only measured analog gain = 1.0
+        # Noise was measured at analog gain 1.0; high ISO extrapolates as digital gain.
+        gain_analog = 1.0
         gain_digit = (iso / self.iso_base).view(-1, 1, 1, 1)
         noise_std = torch.sqrt(
             shotnoise_std**2 * gain_digit * gain_analog

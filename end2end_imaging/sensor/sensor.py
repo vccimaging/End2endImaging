@@ -9,6 +9,7 @@ physically-based camera simulation.
 
 import json
 
+import torch
 import torch.nn as nn
 
 from end2end_imaging.sensor.isp_modules.gamma_correction import GammaCorrection
@@ -26,6 +27,8 @@ class Sensor(nn.Module):
         size (tuple): Physical sensor size (W, H) [mm].
         res (tuple): Pixel resolution (W, H).
         pixel_size (float): Physical pixel pitch [mm], ``size[0] / res[0]``.
+        exposure_calib (float): Multiplier on the ISO 12232 saturation-based
+            exposure model, to match a camera's own ISO rating (SOS/REI).
         isp (nn.Sequential): ISP pipeline (``GammaCorrection`` by default).
 
     Example:
@@ -33,7 +36,7 @@ class Sensor(nn.Module):
         >>> sensor = Sensor.from_config("sensor.json")
     """
 
-    def __init__(self, size=(8.0, 6.0), res=(4000, 3000)):
+    def __init__(self, size=(8.0, 6.0), res=(4000, 3000), exposure_calib=1.0):
         """Initialize a minimal sensor.
 
         Args:
@@ -41,6 +44,8 @@ class Sensor(nn.Module):
                 Defaults to ``(8.0, 6.0)``.
             res (tuple, optional): Pixel resolution (W, H).
                 Defaults to ``(4000, 3000)``.
+            exposure_calib (float, optional): Exposure calibration multiplier.
+                Defaults to ``1.0``.
         """
         super().__init__()
 
@@ -48,6 +53,9 @@ class Sensor(nn.Module):
         self.size = size
         self.res = res
         self.pixel_size = size[0] / res[0]  # mm per pixel
+
+        # Exposure
+        self.exposure_calib = exposure_calib
 
         # ISP: gamma correction only
         self.isp = nn.Sequential(
@@ -70,6 +78,7 @@ class Sensor(nn.Module):
         return cls(
             size=config.get("sensor_size", (8.0, 6.0)),
             res=config.get("sensor_res", (4000, 3000)),
+            exposure_calib=config.get("exposure_calib", 1.0),
         )
 
     def to(self, device):
@@ -84,6 +93,58 @@ class Sensor(nn.Module):
         self.device = device
         self.isp.to(device)
         return self
+
+    # ===============================
+    # Exposure
+    # ===============================
+    def exposure_gain(self, exposure_time, iso):
+        """Normalized raw signal per lux of sensor-plane illuminance.
+
+        Exposure is ``H = E * t`` [lux*s]. With ISO 12232 saturation-based
+        speed, ``H_sat = 78 / ISO`` fills the full scale, so the normalized raw
+        signal is ``H * ISO / 78``.
+
+        Args:
+            exposure_time (float or Tensor): Exposure time t [s], scalar or (B,).
+            iso (float or Tensor): ISO, scalar or (B,).
+
+        Returns:
+            gain: Scalar or (B,) tensor [1 / lux].
+        """
+        return exposure_time * iso * self.exposure_calib / 78.0
+
+    def expose(self, irradiance, exposure_time, iso):
+        """Convert sensor-plane illuminance to the normalized raw signal, with saturation.
+
+        Args:
+            irradiance: Sensor-plane illuminance E [lux], shape (B, C, H, W).
+            exposure_time (float or Tensor): Exposure time [s], scalar or (B,).
+            iso (float or Tensor): ISO, scalar or (B,).
+
+        Returns:
+            img_raw: Normalized raw signal, shape (B, C, H, W), range [0, 1].
+        """
+        gain = self.exposure_gain(exposure_time, iso)
+        gain = torch.as_tensor(gain, dtype=irradiance.dtype, device=irradiance.device)
+        return torch.clamp(irradiance * gain.reshape(-1, 1, 1, 1), 0.0, 1.0)
+
+    def capture(self, irradiance, exposure_time, iso, noise=True):
+        """Capture a raw image from sensor-plane illuminance, quantizing once.
+
+        Exposure and saturation, color filter sampling, optional noise, then ADC.
+
+        Args:
+            irradiance: Sensor-plane illuminance [lux], shape (B, C, H, W).
+            exposure_time (float or Tensor): Exposure time [s], scalar or (B,).
+            iso (float or Tensor): ISO, scalar or (B,).
+            noise (bool, optional): Add sensor noise. Defaults to True.
+
+        Returns:
+            img_raw: Raw image in digital numbers, e.g. Bayer (B, 1, H, W).
+        """
+        iso = torch.as_tensor(iso, dtype=irradiance.dtype, device=irradiance.device)
+        raw = self.linrgb2raw(self.expose(irradiance, exposure_time, iso), quantize=not noise)
+        return self.simu_noise(raw, iso) if noise else raw
 
     def response_curve(self, img_irr):
         """Apply response curve to the irradiance image to get the raw image.
@@ -110,26 +171,28 @@ class Sensor(nn.Module):
         # Inverse gamma correction (isp[0] is GammaCorrection)
         return self.isp[0].reverse(img)
 
-    def linrgb2raw(self, img_linear):
+    def linrgb2raw(self, img_linear, quantize=True):
         """Convert linear RGB image to raw sensor space.
 
         For the base Sensor, raw is the linear image itself (identity).
 
         Args:
             img_linear: Tensor of shape (B, C, H, W), range [0, 1].
+            quantize: Unused; the base sensor has no ADC.
 
         Returns:
             img_raw: Tensor of shape (B, C, H, W), range [0, 1].
         """
         return img_linear
 
-    def simu_noise(self, img):
+    def simu_noise(self, img, iso=None):
         """Simulate sensor noise.
 
         Default is identity (no noise).
 
         Args:
             img: Input image
+            iso: Unused.
 
         Returns:
             img: Same image unchanged
