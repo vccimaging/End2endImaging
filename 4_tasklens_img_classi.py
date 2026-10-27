@@ -21,7 +21,6 @@ from torchvision.datasets import ImageFolder
 from tqdm import tqdm
 from transformers import get_cosine_schedule_with_warmup
 
-import wandb
 from end2end_imaging import GeoLens
 from end2end_imaging.deeplens.imgsim import conv_psf
 from end2end_imaging.utils import set_logger, set_seed
@@ -53,8 +52,6 @@ def config():
 
     # ==> Log
     set_logger(result_dir)
-    if not args["DEBUG"]:
-        raise Exception("Add your wandb logging config here.")
 
     # ==> Device
     if torch.cuda.is_available():
@@ -196,8 +193,6 @@ def validate(lens, net, epoch, args, val_loader):
         torch.save(net.state_dict(), f"{result_dir}/classi_model_best.pth")
 
     logging.info("Validation Accuracy: {:.2f}%".format(100 * acc))
-    if not args["DEBUG"]:
-        wandb.log({"classi_acc": acc})
 
 
 def train(args, lens: GeoLens, net):
@@ -275,9 +270,6 @@ def train(args, lens: GeoLens, net):
             # net_optim.step()
             lens_sche.step()
             # net_sche.step()
-
-            if not args["DEBUG"]:
-                wandb.log({"loss_class": L_classi.detach().item()})
 
             # Print statistics every 1000 batches
             if ii % 100 == 0 and ii > 0:
