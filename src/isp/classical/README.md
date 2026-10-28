@@ -1,4 +1,4 @@
-# Image Signal Processing (ISP) Modules
+# Classical ISP Modules
 
 This directory contains a collection of PyTorch modules that implement various stages of a typical Image Signal Processing (ISP) pipeline. These modules are designed to process raw sensor data and convert it into a viewable image format.
 
@@ -92,3 +92,13 @@ This module is intended to correct for vignetting, which is the reduction of an 
 **Class:** `AutoWhiteBalance`
 
 This module corrects the color balance of the image. It can be applied to either Bayer or RGB images. It supports the `gray_world` algorithm for automatic white balancing and also allows for `manual` gain adjustments. A `reverse` method is provided to undo the white balance operation.
+
+## Pipelines
+
+**File:** `pipeline.py`
+
+Pipelines composed from the modules above. Each takes a Bayer image `[B, 1, H, W]` in digital numbers and returns RGB `[B, 3, H, W]` in `[0, 1]`.
+
+- `SimpleISP`: black level, bilinear demosaic, gray-world white balance, color matrix, gamma.
+- `InvertibleISP`: black level, Malvar demosaic, manual white balance, color matrix, gamma. Its `reverse` method inverts the full pipeline; `RGBSensor` uses it.
+- `OpenISP`: a longer reference pipeline with dead pixel, lens shading, anti-aliasing, and denoise stages. Based on [fast-openISP](https://github.com/QiuJueqin/fast-openISP).

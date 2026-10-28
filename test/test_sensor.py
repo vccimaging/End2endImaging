@@ -1,5 +1,5 @@
 """
-Tests for end2end_imaging/sensor/ - Sensor base class and MonoSensor.
+Tests for src/sensor/ - Sensor base class and MonoSensor.
 """
 
 import math
@@ -8,10 +8,10 @@ import os
 import pytest
 import torch
 
-from end2end_imaging.sensor.sensor import Sensor
-from end2end_imaging.sensor.mono_sensor import MonoSensor
-from end2end_imaging.sensor.rgb_sensor import RGBSensor
-from end2end_imaging.sensor.auto_exposure import AutoExposure
+from src.sensor.sensor import Sensor
+from src.sensor.mono_sensor import MonoSensor
+from src.sensor.rgb_sensor import RGBSensor
+from src.sensor.three_a.auto_exposure import AutoExposure
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CANON_R6 = os.path.join(ROOT, "datasets", "sensors", "canon_r6.json")
@@ -349,7 +349,7 @@ class TestAutoExposure:
 
 @pytest.fixture(scope="module")
 def camera():
-    from end2end_imaging.camera import Camera
+    from src.camera import Camera
 
     return Camera(
         lens_file=os.path.join(ROOT, "datasets", "lenses", "camera", "rf50mm_f1.8.json"),

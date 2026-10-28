@@ -143,7 +143,7 @@ class Camera(Renderer):
                 Defaults to 0.18.
             lens_transmittance (float, optional): Lens transmittance. Defaults to 0.9.
             ae (dict or None, optional): Keyword arguments for
-                [`AutoExposure`][end2end_imaging.sensor.auto_exposure.AutoExposure]
+                [`AutoExposure`][src.sensor.three_a.auto_exposure.AutoExposure]
                 (``target``, ``exposure_time_range``, ``iso_range``). Defaults to None.
             iso_encoding (str, optional): Network ISO channel, ``"linear"``
                 (``iso / iso_scale``) or ``"log2"`` (``log2(iso / 100) / 8``, 0 at
@@ -166,15 +166,15 @@ class Camera(Renderer):
 
         # Sensor
         if sensor_type == "simple":
-            from end2end_imaging.sensor import Sensor
+            from .sensor import Sensor
 
             self.sensor = Sensor.from_config(sensor_file)
         elif sensor_type == "rgb":
-            from end2end_imaging.sensor import RGBSensor
+            from .sensor import RGBSensor
 
             self.sensor = RGBSensor.from_config(sensor_file)
         elif sensor_type == "mono":
-            from end2end_imaging.sensor import MonoSensor
+            from .sensor import MonoSensor
 
             self.sensor = MonoSensor.from_config(sensor_file)
         else:
@@ -185,19 +185,19 @@ class Camera(Renderer):
 
         # Lens
         if lens_type == "geolens":
-            from end2end_imaging.deeplens import GeoLens
+            from .deeplens import GeoLens
 
             self.lens = GeoLens(lens_file, device=device)
         elif lens_type == "hybridlens":
-            from end2end_imaging.deeplens import HybridLens
+            from .deeplens import HybridLens
 
             self.lens = HybridLens(lens_file, device=device)
         elif lens_type == "defocuslens":
-            from end2end_imaging.deeplens import DefocusLens
+            from .deeplens import DefocusLens
 
             self.lens = DefocusLens(lens_file, device=device)
         elif lens_type == "diffraclens":
-            from end2end_imaging.deeplens import DiffractiveLens
+            from .deeplens import DiffractiveLens
 
             self.lens = DiffractiveLens(lens_file, device=device)
         else:
@@ -208,7 +208,7 @@ class Camera(Renderer):
         self.ri_map = None
 
         # Physical capture and 3A
-        from end2end_imaging.sensor.auto_exposure import AutoExposure
+        from .sensor.three_a import AutoExposure
 
         self.scene_key = scene_key
         self.lens_transmittance = lens_transmittance
@@ -403,7 +403,7 @@ class Camera(Renderer):
         """3A: choose the capture settings and record them in ``data_dict``.
 
         - AE: exposure time and ISO. Overrides in ``data_dict`` select the mode,
-          see [`AutoExposure`][end2end_imaging.sensor.auto_exposure.AutoExposure].
+          see [`AutoExposure`][src.sensor.three_a.auto_exposure.AutoExposure].
         - AWB: oracle gains, the white balance that ``unprocess`` removed.
         - AF: not modeled here; focus is set on the lens (``lens.refocus``).
 

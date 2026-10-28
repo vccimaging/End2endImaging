@@ -1,4 +1,4 @@
-"""Tests for end2end_imaging/deeplens/diffraclens.py — DiffractiveLens."""
+"""Tests for src/deeplens/diffraclens.py — DiffractiveLens."""
 
 import pytest
 import torch
@@ -9,7 +9,7 @@ class TestDiffractiveLensInit:
 
     def test_init_empty(self):
         """DiffractiveLens can be created without a file."""
-        from end2end_imaging import DiffractiveLens
+        from src import DiffractiveLens
 
         old_dtype = torch.get_default_dtype()
         lens = DiffractiveLens()

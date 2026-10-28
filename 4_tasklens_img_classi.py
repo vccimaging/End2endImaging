@@ -21,9 +21,9 @@ from torchvision.datasets import ImageFolder
 from tqdm import tqdm
 from transformers import get_cosine_schedule_with_warmup
 
-from end2end_imaging import GeoLens
-from end2end_imaging.deeplens.imgsim import conv_psf
-from end2end_imaging.utils import set_logger, set_seed
+from src import GeoLens
+from src.deeplens.imgsim import conv_psf
+from src.utils import set_logger, set_seed
 
 
 def config():

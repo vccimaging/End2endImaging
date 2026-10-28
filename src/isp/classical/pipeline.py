@@ -12,17 +12,15 @@ Reference:
 import torch
 import torch.nn as nn
 
-from end2end_imaging.sensor.isp_modules import (
-    AntiAliasingFilter,
-    AutoWhiteBalance,
-    BlackLevelCompensation,
-    ColorCorrectionMatrix,
-    DeadPixelCorrection,
-    Demosaic,
-    Denoise,
-    GammaCorrection,
-    LensShadingCorrection,
-)
+from .anti_alising import AntiAliasingFilter
+from .black_level import BlackLevelCompensation
+from .color_matrix import ColorCorrectionMatrix
+from .dead_pixel import DeadPixelCorrection
+from .demosaic import Demosaic
+from .denoise import Denoise
+from .gamma_correction import GammaCorrection
+from .lens_shading import LensShadingCorrection
+from .white_balance import AutoWhiteBalance
 
 
 

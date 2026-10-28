@@ -1,9 +1,9 @@
-"""Tests for end2end_imaging/deeplens/loss.py — PSFLoss and PSFStrehlLoss."""
+"""Tests for src/deeplens/loss.py — PSFLoss and PSFStrehlLoss."""
 
 import pytest
 import torch
 
-from end2end_imaging.deeplens.loss import PSFLoss, PSFStrehlLoss
+from src.deeplens.loss import PSFLoss, PSFStrehlLoss
 
 
 class TestPSFLoss:

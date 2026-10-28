@@ -15,7 +15,7 @@ import torch
 import torchvision
 import os
 
-from end2end_imaging import GeoLens, Camera
+from src import GeoLens, Camera
 
 
 def main():

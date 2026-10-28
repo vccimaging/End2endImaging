@@ -1,4 +1,4 @@
-"""ISP modules for image processing."""
+"""Classical ISP: per-stage modules and the pipelines built from them."""
 
 from .anti_alising import AntiAliasingFilter
 from .black_level import BlackLevelCompensation
@@ -11,6 +11,7 @@ from .gamma_correction import GammaCorrection
 from .lens_shading import LensShadingCorrection
 from .tone_mapping import ToneMapping
 from .white_balance import AutoWhiteBalance
+from .pipeline import InvertibleISP, OpenISP, SimpleISP
 
 __all__ = [
     "AntiAliasingFilter",
@@ -24,4 +25,7 @@ __all__ = [
     "GammaCorrection",
     "LensShadingCorrection",
     "ToneMapping",
+    "SimpleISP",
+    "InvertibleISP",
+    "OpenISP",
 ]

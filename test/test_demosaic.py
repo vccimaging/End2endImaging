@@ -20,7 +20,7 @@ Test strategy:
 import pytest
 import torch
 
-from end2end_imaging.sensor.isp_modules.demosaic import Demosaic
+from src.isp.classical.demosaic import Demosaic
 
 # Standard Bayer patterns supported by the module.
 PATTERNS = ["rggb", "bggr", "grbg", "gbrg"]
@@ -152,7 +152,7 @@ class TestRGBSensorPatternPropagation:
     @pytest.mark.parametrize("pattern", PATTERNS)
     def test_sensor_demosaic_uses_pattern(self, pattern, device_auto):
         """RGBSensor wires bayer_pattern into its embedded Demosaic."""
-        from end2end_imaging.sensor.rgb_sensor import RGBSensor
+        from src.sensor.rgb_sensor import RGBSensor
 
         sensor = RGBSensor(bayer_pattern=pattern)
         sensor.to(device_auto)

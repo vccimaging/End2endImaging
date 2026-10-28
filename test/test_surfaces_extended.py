@@ -6,14 +6,14 @@ Covers: Cubic, Mirror, ThinLens, QTypeFreeform, Spiral.
 import pytest
 import torch
 
-from end2end_imaging.deeplens.geometric_surface import (
+from src.deeplens.geometric_surface import (
     Cubic,
     Mirror,
     QTypeFreeform,
     Spiral,
     ThinLens,
 )
-from end2end_imaging.deeplens.light import Ray
+from src.deeplens.light import Ray
 
 
 class TestCubic:

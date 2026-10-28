@@ -1,12 +1,12 @@
-# Reconstruction Package
+# Neural ISP
 
-The `reconstruction` package provides a collection of neural network architectures for image reconstruction and restoration tasks. These networks serve as simple examples for recovering high-quality images from degraded or distorted inputs captured through optical systems.
+Neural network architectures that reconstruct images from raw or degraded captures. They serve as the learned ISP in end-to-end pipelines, trained jointly with the optics and sensor simulation.
 
-This package is essential for:
+Typical uses:
 -   Reconstructing sharp images from optical aberrations and distortions.
 -   Restoring image quality in end-to-end differentiable imaging pipelines.
--   Implementing joint optics-network optimization for computational cameras.
--   Evaluating different neural architectures for vision restoration tasks.
+-   Joint optics-network optimization for computational cameras.
+-   Comparing network architectures for image restoration.
 
 ## Network Architectures
 
@@ -14,4 +14,4 @@ This package is essential for:
 -   `nafnet.py`: NAFNet (Nonlinear Activation Free Network) implementation for image restoration.
 -   `restormer.py`: Restormer - efficient Transformer for high-resolution image restoration.
 -   `swinir.py`: SwinIR - image restoration using Swin Transformer architecture.
-
+-   `dwdn.py`: DWDN - deep Wiener deconvolution with a NAFNet refinement network, using known PSFs.

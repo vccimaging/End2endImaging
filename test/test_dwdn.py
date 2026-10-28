@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from end2end_imaging.network import DWDN
+from src.isp import DWDN
 
 
 def test_dwdn_wiener_and_training_step(device):

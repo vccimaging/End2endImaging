@@ -1,17 +1,17 @@
 """
-Tests for end2end_imaging/defocuslens.py - Defocus lens model.
+Tests for src/defocuslens.py - Defocus lens model.
 """
 
 import pytest
 import torch
 
-from end2end_imaging.deeplens import DefocusLens
-from end2end_imaging.deeplens.config import DEPTH
+from src.deeplens import DefocusLens
+from src.deeplens.config import DEPTH
 
 
 def test_paraxial_lens_is_not_exported():
     """The old ParaxialLens name should not remain in the public API."""
-    import end2end_imaging.deeplens as deeplens
+    import src.deeplens as deeplens
 
     assert not hasattr(deeplens, "ParaxialLens")
 

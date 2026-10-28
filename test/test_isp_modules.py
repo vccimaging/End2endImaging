@@ -11,9 +11,9 @@ Covers:
 import torch
 import torch.nn as nn
 
-from end2end_imaging.sensor.isp_modules.gamma_correction import GammaCorrection
-from end2end_imaging.sensor.isp_modules.white_balance import AutoWhiteBalance
-from end2end_imaging.sensor.isp_modules.isp import OpenISP
+from src.isp.classical.gamma_correction import GammaCorrection
+from src.isp.classical.white_balance import AutoWhiteBalance
+from src.isp.classical.pipeline import OpenISP
 
 
 class TestOpenISPInit:

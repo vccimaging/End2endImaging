@@ -1,13 +1,13 @@
 """
-Tests for end2end_imaging/utils.py - Utility functions.
+Tests for src/utils.py - Utility functions.
 """
 
 import pytest
 import torch
 import numpy as np
 
-from end2end_imaging.deeplens.ops import interp1d, grid_sample_xy
-from end2end_imaging.utils import (
+from src.deeplens.ops import interp1d, grid_sample_xy
+from src.utils import (
     foc_dist_balanced,
     img2batch,
     batch_psnr,

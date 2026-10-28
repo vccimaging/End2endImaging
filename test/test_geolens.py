@@ -1,13 +1,13 @@
 """
-Tests for end2end_imaging/geolens.py - Main geometric lens class.
+Tests for src/geolens.py - Main geometric lens class.
 """
 
 import os
 import pytest
 import torch
 
-from end2end_imaging import GeoLens
-from end2end_imaging.deeplens.config import DEPTH, DEFAULT_WAVE
+from src import GeoLens
+from src.deeplens.config import DEPTH, DEFAULT_WAVE
 
 
 class TestGeoLensLoading:

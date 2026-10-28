@@ -25,14 +25,11 @@ from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 from tqdm import tqdm
 
-from end2end_imaging import Camera
-from end2end_imaging.network import (
-    DepthAnythingV2Estimator,
-    NAFNet,
-    PerceptualLoss,
-    PhotographicDataset,
-)
-from end2end_imaging.utils import batch_psnr, batch_ssim, setup_experiment
+from src import Camera
+from src.isp import NAFNet
+from src.trainer import PerceptualLoss, PhotographicDataset
+from src.utils import batch_psnr, batch_ssim, setup_experiment
+from src.vision import DepthAnythingV2Estimator
 
 # L1-only by default: easier to optimize early. Enable perceptual via the config
 # once pixel loss has converged enough to provide useful gradients through VGG.
@@ -151,13 +148,13 @@ class Trainer:
             "./datasets/DIV2K_train_HR"
         ):
             logger.info("Downloading DIV2K dataset...")
-            from end2end_imaging.network.dataset import download_div2k
+            from src.trainer.dataset import download_div2k
             download_div2k("./datasets")
         elif train_set_config["dataset"] == "./datasets/BSDS300/images/train" and not os.path.exists(
             "./datasets/BSDS300/images/train"
         ):
             logger.info("Downloading BSDS300 dataset...")
-            from end2end_imaging.network.dataset import download_bsd300
+            from src.trainer.dataset import download_bsd300
             download_bsd300("./datasets")
 
         train_dataset = PhotographicDataset(

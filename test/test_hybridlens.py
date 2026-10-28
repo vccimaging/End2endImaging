@@ -1,4 +1,4 @@
-"""Tests for end2end_imaging/deeplens/hybridlens.py — HybridLens."""
+"""Tests for src/deeplens/hybridlens.py — HybridLens."""
 
 import os
 
@@ -75,7 +75,7 @@ class TestHybridLensIO:
         lens.write_lens_json(out_path)
         assert os.path.exists(out_path)
 
-        from end2end_imaging import HybridLens
+        from src import HybridLens
 
         lens2 = HybridLens(filename=out_path)
         assert lens2.geolens is not None

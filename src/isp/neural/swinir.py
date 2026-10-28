@@ -620,7 +620,7 @@ class PatchEmbed(nn.Module):
 
 
 class PatchUnEmbed(nn.Module):
-    r""" Patch sequence to image (inverse of [`PatchEmbed`][end2end_imaging.network.reconstruction.swinir.PatchEmbed]).
+    r""" Patch sequence to image (inverse of [`PatchEmbed`][src.isp.neural.swinir.PatchEmbed]).
 
     Args:
         img_size (int): Image size.  Default: 224.

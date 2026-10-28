@@ -1,12 +1,12 @@
 """
-Tests for end2end_imaging/deeplens/ray.py - Ray class operations.
+Tests for src/deeplens/ray.py - Ray class operations.
 """
 
 import pytest
 import torch
 
-from end2end_imaging.deeplens.light import Ray
-from end2end_imaging.deeplens.config import DEFAULT_WAVE
+from src.deeplens.light import Ray
+from src.deeplens.config import DEFAULT_WAVE
 
 
 class TestRayInit:

@@ -1,12 +1,12 @@
 """
-Tests for end2end_imaging/deeplens/imgsim/monte_carlo.py - Monte Carlo ray integration.
+Tests for src/deeplens/imgsim/monte_carlo.py - Monte Carlo ray integration.
 """
 
 import pytest
 import torch
 
-from end2end_imaging.deeplens.imgsim import forward_integral, assign_points_to_pixels
-from end2end_imaging.deeplens.light import Ray
+from src.deeplens.imgsim import forward_integral, assign_points_to_pixels
+from src.deeplens.light import Ray
 
 
 class TestForwardIntegral:

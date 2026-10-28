@@ -25,7 +25,7 @@ The core of End2endImaging is the `Camera` class, which composes a lens model an
 
 #### Differentiable Optics ([DeepLens](https://github.com/vccimaging/DeepLens))
 
-The [`deeplens/`](end2end_imaging/deeplens/) module provides differentiable lens models for optical simulation and design:
+The [`deeplens/`](src/deeplens/) module provides differentiable lens models for optical simulation and design:
 
 - **GeoLens** — Multi-element refractive lens via differentiable ray tracing. Supports Zemax/Code V/JSON I/O, automated lens design, and Seidel aberration analysis.
 - **HybridLens** — Refractive lens + diffractive optical element (DOE). Coherent ray tracing + Angular Spectrum Method propagation.
@@ -36,8 +36,8 @@ The [`deeplens/`](end2end_imaging/deeplens/) module provides differentiable lens
 #### Sensor & ISP Simulation
 Physically accurate sensor simulation with Bayer CFA, read/shot noise model, and a composable ISP pipeline (black level, white balance, demosaicing, color correction, gamma, tone mapping). Each stage is a differentiable `torch.nn.Module`.
 
-#### Neural Networks
-Built-in reconstruction networks (NAFNet, UNet, Restormer) for restoring clean images from degraded sensor captures, plus PSF surrogate networks (MLP, SIREN) for fast PSF prediction during training.
+#### Neural ISP & Vision
+Built-in neural ISPs (NAFNet, UNet, Restormer, DWDN) for restoring clean images from degraded sensor captures, vision models such as Depth Anything V2 for depth estimation, plus PSF surrogate networks (MLP, SIREN) for fast PSF prediction during training.
 
 #### Additional features (available upon inquiry):
 
@@ -123,11 +123,13 @@ python 0_hello_deeplens.py
 ```
 End2endImaging/
 │
-├── end2end_imaging/
+├── src/
 │   ├── camera.py          # Camera: composes lens + sensor into a differentiable pipeline
 │   ├── deeplens/          # Differentiable optics (lens models, surfaces, ray tracing)
-│   ├── sensor/            # Sensor simulation (Bayer CFA, noise, ISP pipeline)
-│   └── network/           # Neural networks (reconstruction, PSF surrogates, losses)
+│   ├── sensor/            # Sensor simulation (Bayer CFA, noise) and 3A
+│   ├── isp/               # Classical ISP pipelines and neural ISPs (reconstruction networks)
+│   ├── vision/            # Computer vision models (depth estimation)
+│   └── trainer/           # Datasets and loss functions
 │
 ├── 0_hello_deeplens.py    # Code tutorials
 ├── ...

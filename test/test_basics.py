@@ -1,14 +1,14 @@
 """
-Tests for end2end_imaging core utilities - init_device, optics config constants, and DeepObj.
+Tests for src core utilities - init_device, optics config constants, and DeepObj.
 """
 
 import pytest
 import torch
 
 
-from end2end_imaging import init_device
-from end2end_imaging.deeplens.base import DeepObj
-from end2end_imaging.deeplens.config import (
+from src import init_device
+from src.deeplens.base import DeepObj
+from src.deeplens.config import (
     DEPTH,
     DEFAULT_WAVE,
     EPSILON,

@@ -2,12 +2,12 @@
 __pycache__/
 .DS_Store
 CLAUDE.md
-end2end_imaging.egg-info/
+src.egg-info/
 0_test.py
 *.png
 *.sh
 results/
-end2end_imaging/do_code/
+src/do_code/
 !lenses/*.png
 !lenses/**/*.png
 !images/*.png

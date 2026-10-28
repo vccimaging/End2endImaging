@@ -121,8 +121,8 @@ class LayerNorm(nn.Module):
 
     Args:
         dim: Number of channels to normalize.
-        LayerNorm_type: ``"BiasFree"`` selects [`BiasFree_LayerNorm`][end2end_imaging.network.reconstruction.restormer.BiasFree_LayerNorm];
-            any other value selects [`WithBias_LayerNorm`][end2end_imaging.network.reconstruction.restormer.WithBias_LayerNorm].
+        LayerNorm_type: ``"BiasFree"`` selects [`BiasFree_LayerNorm`][src.isp.neural.restormer.BiasFree_LayerNorm];
+            any other value selects [`WithBias_LayerNorm`][src.isp.neural.restormer.WithBias_LayerNorm].
     """
 
     def __init__(self, dim, LayerNorm_type):
@@ -265,8 +265,8 @@ class Attention(nn.Module):
 class TransformerBlock(nn.Module):
     """Restormer transformer block combining MDTA attention and a GDFN.
 
-    Applies layer-normalized [`Attention`][end2end_imaging.network.reconstruction.restormer.Attention]
-    and [`FeedForward`][end2end_imaging.network.reconstruction.restormer.FeedForward]
+    Applies layer-normalized [`Attention`][src.isp.neural.restormer.Attention]
+    and [`FeedForward`][src.isp.neural.restormer.FeedForward]
     sub-layers, each with a residual connection.
 
     Args:

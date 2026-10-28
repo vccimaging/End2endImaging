@@ -1,14 +1,14 @@
 """
-Tests for end2end_imaging/deeplens/geometric_surface/ - Geometric surface classes.
+Tests for src/deeplens/geometric_surface/ - Geometric surface classes.
 """
 
 import pytest
 import torch
 import math
 
-from end2end_imaging.deeplens.geometric_surface import Spheric, Aspheric, Aperture, Plane
-from end2end_imaging.deeplens.geometric_surface.base import Surface
-from end2end_imaging.deeplens.light import Ray
+from src.deeplens.geometric_surface import Spheric, Aspheric, Aperture, Plane
+from src.deeplens.geometric_surface.base import Surface
+from src.deeplens.light import Ray
 
 
 class TestSphericSurface:

@@ -1,11 +1,11 @@
 """
-Tests for end2end_imaging/deeplens/imgsim/psf.py - PSF convolution functions.
+Tests for src/deeplens/imgsim/psf.py - PSF convolution functions.
 """
 
 import pytest
 import torch
 
-from end2end_imaging.deeplens.imgsim import (
+from src.deeplens.imgsim import (
     conv_psf,
     conv_psf_map,
     splat_psf_per_pixel,

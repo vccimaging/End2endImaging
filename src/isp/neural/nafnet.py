@@ -346,19 +346,19 @@ def replace_layers(model, base_size, train_size, fast_imp, **kwargs):
 
 
 class Local_Base:
-    """Mixin that swaps global pooling for local pooling via [`replace_layers`][end2end_imaging.network.reconstruction.nafnet.replace_layers]."""
+    """Mixin that swaps global pooling for local pooling via [`replace_layers`][src.isp.neural.nafnet.replace_layers]."""
 
     def convert(self, *args, train_size, **kwargs):
         """Replace global pooling layers and run a dummy forward to set windows.
 
         Args:
             *args: Positional arguments forwarded to
-                [`replace_layers`][end2end_imaging.network.reconstruction.nafnet.replace_layers]
+                [`replace_layers`][src.isp.neural.nafnet.replace_layers]
                 (e.g. ``base_size``, ``fast_imp``).
             train_size: Training input size used to build the dummy tensor and
                 configure the local pooling windows.
             **kwargs: Additional keyword arguments forwarded to
-                [`replace_layers`][end2end_imaging.network.reconstruction.nafnet.replace_layers].
+                [`replace_layers`][src.isp.neural.nafnet.replace_layers].
         """
         replace_layers(self, *args, train_size=train_size, **kwargs)
         imgs = torch.rand(train_size)

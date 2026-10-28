@@ -12,7 +12,7 @@ import json
 import torch
 import torch.nn as nn
 
-from end2end_imaging.sensor.isp_modules.gamma_correction import GammaCorrection
+from ..isp.classical.gamma_correction import GammaCorrection
 
 
 class Sensor(nn.Module):
@@ -21,7 +21,7 @@ class Sensor(nn.Module):
     The simplest sensor model: records physical size and resolution, and
     applies only a gamma correction in the ISP forward pass.  For a sensor
     with noise simulation and Bayer demosaicing use
-    [`RGBSensor`][end2end_imaging.sensor.rgb_sensor.RGBSensor].
+    [`RGBSensor`][src.sensor.rgb_sensor.RGBSensor].
 
     Attributes:
         size (tuple): Physical sensor size (W, H) [mm].

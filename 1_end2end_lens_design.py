@@ -21,10 +21,10 @@ from torchvision.utils import save_image
 from PIL import Image
 from tqdm import tqdm
 
-from end2end_imaging import GeoLens
-from end2end_imaging.network import NAFNet
-from end2end_imaging.network.dataset import ImageDataset
-from end2end_imaging.utils import (
+from src import GeoLens
+from src.isp import NAFNet
+from src.trainer import ImageDataset
+from src.utils import (
     batch_PSNR,
     batch_SSIM,
     denormalize_ImageNet,
@@ -88,14 +88,14 @@ def end2end_train(lens: GeoLens, net, args):
     if args["train"]["train_dir"] == "./datasets/DIV2K_train_HR" and not os.path.exists(
         "./datasets/DIV2K_train_HR"
     ):
-        from end2end_imaging.network.dataset import download_div2k
+        from src.trainer.dataset import download_div2k
         download_div2k("./datasets")
     elif args["train"][
         "train_dir"
     ] == "./datasets/BSDS300/images/train" and not os.path.exists(
         "./datasets/BSDS300/images/train"
     ):
-        from end2end_imaging.network.dataset import download_bsd300
+        from src.trainer.dataset import download_bsd300
         download_bsd300("./datasets")
 
     train_set = ImageDataset(args["train"]["train_dir"], lens.sensor_res)

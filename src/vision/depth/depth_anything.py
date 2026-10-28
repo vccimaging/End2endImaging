@@ -3,7 +3,7 @@
 Uses Depth Anything V2 (from Hugging Face Transformers) to estimate per-pixel
 depth from sRGB inputs, then maps the model's relative inverse-depth output to
 positive metric depth (mm) in a configured scene range. The metric depth is the
-contract expected by [`Camera.render`][end2end_imaging.camera.Camera.render] with
+contract expected by [`Camera.render`][src.camera.Camera.render] with
 ``render_mode="psf_patch_depth_interp"``.
 """
 
