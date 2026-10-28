@@ -45,3 +45,25 @@ def test_tasklens_training_and_validation(tmp_path, sample_singlet_lens):
     assert torch.equal(net[0].running_mean, torch.zeros_like(net[0].running_mean))
     assert (tmp_path / "epoch1.json").is_file()
     assert not (tmp_path / "epoch2.json").exists()
+
+
+def test_exposure_noise_example(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(root)
+    example = runpy.run_path(str(root / "9_exposure_noise.py"))
+
+    # Auto exposure holds brightness, so dimmer scenes need more ISO and get noisier
+    camera = example["Camera"](
+        lens_file="./datasets/lenses/camera/rf50mm_f1.8.json",
+        sensor_file="./datasets/sensors/canon_r6.json",
+        device="cpu",
+    )
+    img = example["load_image"](res=64)
+    results = [example["capture"](camera, img, lux=lux) for lux in (1000, 10, 1)]
+    snr, iso = [r[1] for r in results], [r[3] for r in results]
+    assert snr[0] > snr[1] > snr[2]
+    assert iso[0] < iso[1] < iso[2]
+
+    out = tmp_path / "exposure_noise.png"
+    example["main"](str(out))
+    assert out.is_file()

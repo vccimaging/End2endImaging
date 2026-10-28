@@ -118,6 +118,11 @@ Run the demo code:
 python 0_hello_deeplens.py
 ```
 
+See how scene brightness, exposure, and ISO change the simulated image and its noise:
+```
+python 9_exposure_noise.py
+```
+
 ## Project Structure
 
 ```
