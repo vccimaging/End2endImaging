@@ -19,7 +19,6 @@ import json
 import torch
 import torch.nn as nn
 
-from ...sensor.three_a import AutoWhiteBalance
 from .anti_alising import AntiAliasingFilter
 from .black_level import BlackLevelCompensation
 from .color_matrix import ColorCorrectionMatrix
@@ -63,7 +62,7 @@ class SimpleISP(nn.Module):
         self.isp = nn.Sequential(
             BlackLevelCompensation(bit=bit, black_level=black_level),
             Demosaic(bayer_pattern=bayer_pattern, method="bilinear"),
-            WhiteBalance(awb=AutoWhiteBalance(method="gray_world")),
+            WhiteBalance(method="gray_world"),
             ColorCorrectionMatrix(ccm_matrix=color_matrix),
             GammaCorrection(gamma_param=gamma_param),
         )
@@ -393,7 +392,7 @@ class OpenISP(nn.Module):
             Denoise(method=None),
             # 3. Demosaic, process in rgb space
             Demosaic(bayer_pattern=bayer_pattern, method="bilinear"),
-            WhiteBalance(awb=AutoWhiteBalance(method="gray_world")),
+            WhiteBalance(method="gray_world"),
             ColorCorrectionMatrix(ccm_matrix=self.ccm_matrix),
             GammaCorrection(gamma_param=self.gamma_param),
             # 4. Convert to ycrcb space and do image enhancement

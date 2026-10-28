@@ -91,7 +91,7 @@ This module is intended to correct for vignetting, which is the reduction of an 
 **File:** `white_balance.py`
 **Class:** `WhiteBalance`
 
-This module corrects the color balance of the image by multiplying each color by its gain. It can be applied to either Bayer or RGB images. The gains come from an auto white balance controller (`src.sensor.three_a.AutoWhiteBalance`, e.g. `gray_world`) when one is given, else the calibrated `white_balance` gains. A `reverse` method is provided to undo the white balance operation.
+This module corrects the color balance of the image by multiplying each color by its gain. It can be applied to either Bayer or RGB images. With `method="manual"` it applies the calibrated `white_balance` gains; with `method="gray_world"` it estimates the gains from each image using `gray_world_gains`, which the auto white balance controller in `src.camera` also uses. A `reverse` method is provided to undo the white balance operation.
 
 ## Pipelines
 

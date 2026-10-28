@@ -4,12 +4,15 @@
 # Licensed under the Apache License, Version 2.0.
 # See LICENSE file in the project root for full license information.
 
-"""Camera contains a lens and a sensor, working as an image simulator in an end-to-end computational imaging pipeline."""
+"""Camera contains a lens, a sensor, an ISP, and the 3A controllers, working as an image simulator in an end-to-end computational imaging pipeline."""
 
 import math
 
 import torch
 import torch.nn.functional as F
+
+from .isp.classical.white_balance import gray_world_gains
+from .sensor.cfa import check_pattern
 
 
 # ===========================================
@@ -75,6 +78,158 @@ class Renderer:
             NotImplementedError: Always, unless overridden by a subclass.
         """
         raise NotImplementedError
+
+
+# ===========================================
+# 3A controllers
+# ===========================================
+# 3A picks capture settings and never touches pixels. Camera applies them:
+# AE to the sensor, AWB to the ISP, AF to the lens.
+class AutoExposure:
+    """Auto exposure (AE) controller.
+
+    AE meters the sensor-plane illuminance and picks the exposure time and ISO
+    that bring the mean raw signal to ``target``. The raw signal is linear in
+    ``t * ISO``, so the solve is closed-form.
+
+    The mode follows which settings are given:
+        - neither: program. Shorten the exposure time at the lowest ISO; once
+          it reaches its maximum, raise ISO.
+        - ``iso``: ISO priority, picks the exposure time.
+        - ``exposure_time``: shutter priority, picks the ISO.
+        - both: manual, returned unchanged.
+
+    Settings that hit their limits leave the image under- or overexposed, as
+    in a real camera.
+    """
+
+    def __init__(self, target=0.113, exposure_time_range=(1 / 8000, 1 / 30), iso_range=(100, 25600)):
+        """Initialize the controller.
+
+        Args:
+            target (float, optional): Mean metered raw signal, as a fraction of
+                full scale. Defaults to 0.113, the reflected-light meter equation
+                (K = 12.5, lens transmittance 0.9) under saturation-based ISO.
+            exposure_time_range (tuple, optional): Shutter limits (min, max) [s].
+                Defaults to ``(1/8000, 1/30)``; 1/30 s is a handheld limit.
+            iso_range (tuple, optional): ISO limits (min, max). Defaults to
+                ``(100, 25600)``.
+        """
+        self.target = target
+        self.exposure_time_range = tuple(exposure_time_range)
+        self.iso_range = tuple(iso_range)
+
+    def __call__(self, irradiance, gain_per_lux_s, exposure_time=None, iso=None):
+        """Pick the exposure time and ISO.
+
+        Args:
+            irradiance (torch.Tensor): Sensor-plane illuminance [lux], shape
+                (B, C, H, W). Metered on the green channel (the ISO reference),
+                or the channel mean for non-RGB input.
+            gain_per_lux_s (float): Sensor sensitivity, normalized raw signal
+                per lux*s at ISO 1 (``sensor.exposure_gain(1.0, 1.0)``).
+            exposure_time (float or Tensor, optional): Fixed exposure time [s].
+            iso (float or Tensor, optional): Fixed ISO.
+
+        Returns:
+            tuple: ``(exposure_time, iso)``, each (B,) or the given value.
+        """
+        if exposure_time is not None and iso is not None:
+            return exposure_time, iso
+        metered = irradiance[:, 1] if irradiance.shape[1] == 3 else irradiance.mean(dim=1)
+        metered = metered.mean(dim=(-2, -1))  # (B,)
+        product = self.target / (metered * gain_per_lux_s + 1e-12)  # t * ISO
+        t_min, t_max = self.exposure_time_range
+        iso_min, iso_max = self.iso_range
+        if exposure_time is None and iso is None:
+            exposure_time = (product / iso_min).clamp(t_min, t_max)
+        if iso is None:
+            iso = (product / exposure_time).clamp(iso_min, iso_max)
+        else:
+            exposure_time = (product / iso).clamp(t_min, t_max)
+        return exposure_time, iso
+
+
+class AutoWhiteBalance:
+    """Auto white balance (AWB) controller.
+
+    Methods:
+        - ``"gray_world"``: gains that equalize the R, G, and B means, with the
+          green gain fixed at 1 (``gray_world_gains`` in the ISP).
+        - ``"manual"``: the given gains, e.g. calibrated ones.
+
+    The gains from the last call are stored in ``last_gains`` for inspection.
+    """
+
+    def __init__(self, method="gray_world", bayer_pattern="rggb"):
+        """Initialize the controller.
+
+        Args:
+            method (str, optional): AWB method, ``"gray_world"`` or ``"manual"``.
+                Defaults to ``"gray_world"``.
+            bayer_pattern (str, optional): Bayer pattern of Bayer input, one of
+                "rggb", "bggr", "grbg", "gbrg". Defaults to ``"rggb"``.
+
+        Raises:
+            ValueError: If ``method`` or ``bayer_pattern`` is not supported.
+        """
+        if method not in ("gray_world", "manual"):
+            raise ValueError(f"Unknown AWB method: {method}")
+        self.method = method
+        self.bayer_pattern = check_pattern(bayer_pattern)
+        self.last_gains = None
+
+    def __call__(self, img, gains=None):
+        """Pick white balance gains.
+
+        Args:
+            img (torch.Tensor): Raw Bayer image (B, 1, H, W) or linear RGB
+                image (B, 3, H, W).
+            gains (torch.Tensor, optional): Gains (R, G, B) for ``"manual"``,
+                shape (3,) or (B, 3).
+
+        Returns:
+            torch.Tensor: Gains (R, G, B), shape (B, 3).
+
+        Raises:
+            ValueError: If ``"manual"`` is called without gains.
+        """
+        if self.method == "manual":
+            if gains is None:
+                raise ValueError("Manual AWB needs gains.")
+            gains = torch.as_tensor(gains).expand(img.shape[0], 3)
+        else:
+            gains = gray_world_gains(img, self.bayer_pattern)
+        self.last_gains = gains.detach()
+        return gains
+
+
+class AutoFocus:
+    """Auto focus (AF) controller.
+
+    Only manual focus is modeled: a fixed focus distance. The lens has a single
+    focus setting, so AF decides once per batch, not per sample. Camera applies
+    it with ``lens.refocus``.
+    """
+
+    def __init__(self, foc_dist=None):
+        """Initialize the controller.
+
+        Args:
+            foc_dist (float, optional): Focus distance [mm], in the lens's
+                object-space convention (negative z for GeoLens, e.g. -10000
+                focuses at 10 m). None keeps the lens's current focus.
+                Defaults to None.
+        """
+        self.foc_dist = foc_dist
+
+    def __call__(self):
+        """Pick the focus distance.
+
+        Returns:
+            float or None: Focus distance [mm], or None to keep the current focus.
+        """
+        return self.foc_dist
 
 
 # ===========================================
@@ -154,10 +309,10 @@ class Camera(Renderer):
                 Defaults to 0.18.
             lens_transmittance (float, optional): Lens transmittance. Defaults to 0.9.
             ae (dict or None, optional): Keyword arguments for
-                [`AutoExposure`][src.sensor.three_a.auto_exposure.AutoExposure]
+                [`AutoExposure`][src.camera.AutoExposure]
                 (``target``, ``exposure_time_range``, ``iso_range``). Defaults to None.
             af (dict or None, optional): Keyword arguments for
-                [`AutoFocus`][src.sensor.three_a.auto_focus.AutoFocus]
+                [`AutoFocus`][src.camera.AutoFocus]
                 (``foc_dist``). Defaults to None, which keeps the lens focus.
             iso_encoding (str, optional): Network ISO channel, ``"linear"``
                 (``iso / iso_scale``) or ``"log2"`` (``log2(iso / 100) / 8``, 0 at
@@ -229,8 +384,6 @@ class Camera(Renderer):
         self.ri_map = None
 
         # Physical capture and 3A
-        from .sensor.three_a import AutoExposure, AutoFocus, AutoWhiteBalance
-
         self.scene_key = scene_key
         self.lens_transmittance = lens_transmittance
         self.ae = AutoExposure(**(ae or {}))
@@ -429,7 +582,7 @@ class Camera(Renderer):
         """3A: choose the capture settings and record them in ``data_dict``.
 
         - AE: exposure time and ISO. Overrides in ``data_dict`` select the mode,
-          see [`AutoExposure`][src.sensor.three_a.auto_exposure.AutoExposure].
+          see [`AutoExposure`][src.camera.AutoExposure].
         - AWB: oracle gains, the white balance that ``unprocess`` removed
           (the ISP's calibrated gains, ``isp.wb``).
         - AF: runs before the optics, see :meth:`auto_focus`.

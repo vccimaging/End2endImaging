@@ -8,28 +8,69 @@ import torch.nn as nn
 from ...sensor.cfa import check_pattern, color_masks
 
 
+def gray_world_gains(img, bayer_pattern="rggb"):
+    """Gray-world white balance gains: equalize the R, G, and B means, green gain fixed at 1.
+
+    This is the image statistic behind gray-world auto white balance. The
+    ``WhiteBalance`` stage and the AWB controller in ``src.camera`` both use it.
+
+    Args:
+        img: Bayer image [B, 1, H, W] (each color averaged over its own samples)
+            or RGB image [B, 3, H, W].
+        bayer_pattern: Bayer pattern for Bayer input, one of "rggb", "bggr", "grbg", "gbrg".
+
+    Returns:
+        gains: RGB gains, shape [B, 3].
+    """
+    if img.shape[1] == 1:
+        _, _, H, W = img.shape
+        r_mask, g_mask, b_mask = color_masks(H, W, bayer_pattern, device=img.device)
+
+        # Average of each color's samples
+        r_avg = torch.sum(img * r_mask.view(1, 1, H, W), dim=[2, 3]) / torch.sum(r_mask)
+        g_avg = torch.sum(img * g_mask.view(1, 1, H, W), dim=[2, 3]) / torch.sum(g_mask)
+        b_avg = torch.sum(img * b_mask.view(1, 1, H, W), dim=[2, 3]) / torch.sum(b_mask)
+
+        # Gains that make the averages equal
+        g_gain = torch.ones_like(g_avg)
+        r_gain = g_avg / (r_avg + 1e-6)
+        b_gain = g_avg / (b_avg + 1e-6)
+        return torch.cat([r_gain, g_gain, b_gain], dim=1)
+
+    rgb_avg = torch.mean(img, dim=[2, 3], keepdim=True)
+    g_avg = rgb_avg[:, 1:2, :, :]
+    gains = g_avg / (rgb_avg + 1e-6)
+    return gains.flatten(1)
+
+
 class WhiteBalance(nn.Module):
     """White balance (WB): multiplies each color by its gain.
 
-    The gains come from an auto white balance controller
-    (``src.sensor.three_a.AutoWhiteBalance``) when one is given, else the
-    calibrated ``white_balance`` gains. ``reverse()`` always inverts the
-    calibrated gains (used to unprocess images).
+    With ``method="manual"`` the calibrated ``white_balance`` gains are applied;
+    with ``method="gray_world"`` the gains are estimated from each input and
+    stored in ``last_gains``. ``reverse()`` always inverts the calibrated gains
+    (used to unprocess images).
     """
 
-    def __init__(self, white_balance=(2.0, 1.0, 1.8), bayer_pattern="rggb", awb=None):
+    def __init__(self, white_balance=(2.0, 1.0, 1.8), bayer_pattern="rggb", method="manual"):
         """Initialize white balance.
 
         Args:
             white_balance: Calibrated RGB gains, shape [3].
             bayer_pattern: Bayer pattern for Bayer input, one of "rggb", "bggr", "grbg", "gbrg".
-            awb: Optional ``AutoWhiteBalance`` controller that picks the gains for
-                each input. None applies ``white_balance``.
+            method: "manual" applies ``white_balance``; "gray_world" estimates
+                the gains from each input.
+
+        Raises:
+            ValueError: If ``method`` or ``bayer_pattern`` is not supported.
         """
         super().__init__()
+        if method not in ("manual", "gray_world"):
+            raise ValueError(f"Unknown white balance method: {method}")
+        self.method = method
         self.bayer_pattern = check_pattern(bayer_pattern)
         self.register_buffer('white_balance', torch.tensor(white_balance))
-        self.awb = awb
+        self.last_gains = None
 
     def sample_augmentation(self):
         """Sample augmentation for synthetic data generation.
@@ -92,7 +133,11 @@ class WhiteBalance(nn.Module):
         Returns:
             output_tensor: Output tensor [B, 1, H, W] or [B, 3, H, W].
         """
-        gains = self.white_balance if self.awb is None else self.awb(input_tensor)
+        if self.method == "gray_world":
+            gains = gray_world_gains(input_tensor, self.bayer_pattern)
+            self.last_gains = gains.detach()
+        else:
+            gains = self.white_balance
         if input_tensor.shape[1] == 1:
             return self.apply_wb_bayer(input_tensor, gains)
         else:

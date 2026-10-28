@@ -12,7 +12,7 @@ import torch
 from src.sensor.sensor import Sensor
 from src.sensor.mono_sensor import MonoSensor
 from src.sensor.rgb_sensor import RGBSensor
-from src.sensor.three_a import AutoExposure, AutoWhiteBalance
+from src.camera import AutoExposure, AutoWhiteBalance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CANON_R6 = os.path.join(ROOT, "datasets", "sensors", "canon_r6.json")

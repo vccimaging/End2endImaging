@@ -8,13 +8,13 @@ Covers:
   because ``gamma_param_org`` was created lazily in sample_augmentation()).
 """
 
+import pytest
 import torch
 import torch.nn as nn
 
 from src.isp.classical.gamma_correction import GammaCorrection
 from src.isp.classical.white_balance import WhiteBalance
 from src.isp.classical.pipeline import OpenISP
-from src.sensor.three_a import AutoWhiteBalance
 
 
 class TestOpenISPInit:
@@ -54,16 +54,16 @@ class TestWhiteBalance:
     """Test the white balance stage: gains on Bayer and RGB input, and augmentation reset."""
 
     def test_gray_world_bayer_bggr(self):
-        """With a gray-world AWB controller, a BGGR mosaic is equalized and the gains reported."""
+        """Gray world on a BGGR mosaic equalizes channels and reports the gains."""
         bayer = torch.zeros(1, 1, 4, 4)
         bayer[..., 0::2, 0::2] = 0.2  # B
         bayer[..., 0::2, 1::2] = 0.5  # G
         bayer[..., 1::2, 0::2] = 0.5  # G
         bayer[..., 1::2, 1::2] = 0.25  # R
-        awb = AutoWhiteBalance(method="gray_world", bayer_pattern="bggr")
-        out = WhiteBalance(bayer_pattern="bggr", awb=awb)(bayer)
+        wb = WhiteBalance(bayer_pattern="bggr", method="gray_world")
+        out = wb(bayer)
         assert torch.allclose(out, torch.full_like(out, 0.5), atol=1e-4)
-        assert torch.allclose(awb.last_gains, torch.tensor([[2.0, 1.0, 2.5]]), atol=1e-4)
+        assert torch.allclose(wb.last_gains, torch.tensor([[2.0, 1.0, 2.5]]), atol=1e-4)
 
     def test_calibrated_gains_rgb(self):
         """Without a controller the calibrated gains apply, and reverse() undoes them."""
@@ -78,3 +78,8 @@ class TestWhiteBalance:
         wb = WhiteBalance(white_balance=(2.0, 1.0, 1.8))
         wb.reset_augmentation()
         assert torch.allclose(wb.white_balance, torch.tensor([2.0, 1.0, 1.8]))
+
+    def test_unknown_method(self):
+        """An unknown method fails at construction."""
+        with pytest.raises(ValueError):
+            WhiteBalance(method="naive")

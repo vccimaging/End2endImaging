@@ -4,9 +4,9 @@ This document outlines the file structure of the `src` package (End2endImaging).
 
 ## Top-Level
 
--   **`__init__.py`**: Package entry point. Exports `init_device()`, the optics API from `deeplens`, `Camera`, the sensor classes and 3A controllers, and the ISP pipelines and networks. `vision` and `trainer` are not imported here; import them explicitly.
+-   **`__init__.py`**: Package entry point. Exports `init_device()`, the optics API from `deeplens`, `Camera` and the 3A controllers, the sensor classes, and the ISP pipelines and networks. `vision` and `trainer` are not imported here; import them explicitly.
 
--   **`camera.py`**: `Camera` combines a lens, a sensor, an ISP, and 3A into an image simulator for end-to-end training. It owns the ISP and applies the settings that 3A picks.
+-   **`camera.py`**: `Camera` combines a lens, a sensor, an ISP, and 3A into an image simulator for end-to-end training. It owns the ISP and applies the settings that 3A picks. The 3A controllers live in the same file: `AutoExposure` (exposure time and ISO, applied to the sensor), `AutoWhiteBalance` (white balance gains, for the ISP), and `AutoFocus` (focus distance, applied to the lens). They choose settings and never modify pixels.
 
 -   **`utils.py`**: General-purpose utilities (image I/O, batch metrics like PSNR/SSIM, normalization, video creation, logging, seeding).
 
@@ -20,7 +20,6 @@ Image sensors: exposure, color filter sampling, noise, and ADC. Sensors do not h
 
 -   `sensor.py`, `mono_sensor.py`, `rgb_sensor.py`: Sensor implementations.
 -   `cfa.py`: Color filter array: the Bayer layout and mosaic sampling.
--   `three_a/`: 3A controllers that choose capture settings and never modify pixels: `AutoExposure` (exposure time and ISO), `AutoWhiteBalance` (white balance gains), `AutoFocus` (focus distance).
 
 ## `isp/`
 
@@ -49,5 +48,5 @@ Imports inside `src/` are relative, and each subpackage may only import the ones
 | Module | May import |
 |---|---|
 | `deeplens`, `sensor`, `vision`, `trainer`, `utils` | nothing else in `src` |
-| `isp` | `sensor` (the color filter array layout and the AWB controller) |
+| `isp` | `sensor` (the color filter array layout) |
 | `camera` | `deeplens`, `sensor`, `isp` |

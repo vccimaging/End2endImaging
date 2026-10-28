@@ -13,7 +13,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 ALLOWED = {
     "deeplens": set(),
     "sensor": set(),
-    "isp": {"sensor"},  # The color filter array layout and the AWB controller.
+    "isp": {"sensor"},  # The color filter array layout.
     "vision": set(),
     "trainer": set(),
     "utils": set(),

@@ -2,7 +2,7 @@
 
 Subpackages:
     deeplens: Differentiable optics (vendored from DeepLens).
-    sensor: Image sensors and 3A (auto exposure, white balance, focus).
+    sensor: Image sensors: exposure, color filter sampling, noise, ADC.
     isp: Image signal processing, classical pipelines and neural ISPs.
     vision: Computer vision models (e.g. depth estimation).
     trainer: Datasets and loss functions for training.
@@ -37,11 +37,11 @@ from . import deeplens as _deeplens
 from .deeplens import *
 from .deeplens.geolens_pkg import create_lens
 
-# camera
-from .camera import Camera
+# camera and 3A
+from .camera import AutoExposure, AutoFocus, AutoWhiteBalance, Camera
 
 # sensor
-from .sensor import AutoExposure, AutoFocus, AutoWhiteBalance, MonoSensor, RGBSensor, Sensor
+from .sensor import MonoSensor, RGBSensor, Sensor
 
 # isp
 from .isp import (
@@ -60,12 +60,12 @@ __all__ = [
     *_deeplens.__all__,
     "create_lens",
     "Camera",
-    "Sensor",
-    "MonoSensor",
-    "RGBSensor",
     "AutoExposure",
     "AutoWhiteBalance",
     "AutoFocus",
+    "Sensor",
+    "MonoSensor",
+    "RGBSensor",
     "GammaISP",
     "MonoISP",
     "SimpleISP",
