@@ -1,4 +1,4 @@
-"""Monochrome sensor with noise model and ISP.
+"""Monochrome sensor with noise model.
 
 Example: infrared sensor
 """
@@ -6,15 +6,15 @@ Example: infrared sensor
 import json
 
 import torch
-import torch.nn as nn
 
 from .sensor import Sensor
-from ..isp.classical.black_level import BlackLevelCompensation
-from ..isp.classical.gamma_correction import GammaCorrection
 
 
 class MonoSensor(Sensor):
-    """Monochrome sensor with noise simulation and ISP."""
+    """Monochrome sensor with noise simulation.
+
+    ``Camera`` pairs it with ``MonoISP`` (black level compensation and gamma).
+    """
 
     def __init__(
         self,
@@ -63,12 +63,6 @@ class MonoSensor(Sensor):
             response = torch.tensor(spectral_response, dtype=torch.float32)
             self.spectral_response = response / response.sum()
 
-        # ISP: black level compensation + gamma
-        self.isp = nn.Sequential(
-            BlackLevelCompensation(bit, black_level),
-            GammaCorrection(),
-        )
-
     @classmethod
     def from_config(cls, sensor_file):
         """Create a MonoSensor from a JSON config file.
@@ -100,7 +94,7 @@ class MonoSensor(Sensor):
         )
 
     def to(self, device):
-        """Move the sensor, its ISP pipeline, and spectral response to a device.
+        """Move the sensor and its spectral response to a device.
 
         Args:
             device: Target device (e.g. ``torch.device("cuda")``).
@@ -134,20 +128,6 @@ class MonoSensor(Sensor):
                 img_raw = img_spectral.mean(dim=1, keepdim=True)
 
         return img_raw
-
-    def unprocess(self, img):
-        """Inverse ISP: convert gamma-corrected image back to linear RGB space.
-
-        Args:
-            img: Tensor of shape (B, C, H, W), range [0, 1] in display space.
-
-        Returns:
-            img_linear: Tensor of shape (B, C, H, W), range [0, 1] in linear space.
-        """
-        # Only reverse gamma correction
-        # isp[0] = BlackLevelCompensation, isp[1] = GammaCorrection
-        img_linear = self.isp[1].reverse(img)
-        return img_linear
 
     def linrgb2raw(self, img_linear, quantize=True):
         """Convert linear image to n-bit raw digital number.

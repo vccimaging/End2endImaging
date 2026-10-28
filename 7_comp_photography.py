@@ -143,12 +143,12 @@ class Trainer:
 
     def compute_loss(self, outputs, targets):
         """Compute loss between (unclamped) model outputs and RGGB targets."""
-        sensor = self.camera.sensor
+        camera = self.camera
         # Intentional ISP-domain augmentation: random gamma/CCM/AWB shared by outputs and targets per step.
-        sensor.sample_augmentation()
+        camera.isp.sample_augmentation()
         # Clamp only for the gamma-bounded RGB path; raw_loss keeps gradients on saturating pixels.
-        outputs_rgb = sensor.process2rgb(outputs.clamp(0, 1), in_type="rggb")
-        targets_rgb = sensor.process2rgb(targets, in_type="rggb")
+        outputs_rgb = camera.raw2rgb(outputs.clamp(0, 1))
+        targets_rgb = camera.raw2rgb(targets)
 
         rgb_loss = self.l1_loss(outputs_rgb, targets_rgb) + 0.5 * self.lpips_loss(outputs_rgb, targets_rgb)
         raw_loss = self.l1_loss(outputs, targets)
@@ -161,10 +161,10 @@ class Trainer:
 
     def compute_metrics(self, outputs, targets):
         """Compute scalar PSNR / SSIM / LPIPS in sRGB space."""
-        sensor = self.camera.sensor
-        sensor.reset_augmentation()
-        outputs_rgb = sensor.process2rgb(outputs, in_type="rggb")
-        targets_rgb = sensor.process2rgb(targets, in_type="rggb")
+        camera = self.camera
+        camera.isp.reset_augmentation()
+        outputs_rgb = camera.raw2rgb(outputs)
+        targets_rgb = camera.raw2rgb(targets)
         # batch_psnr returns shape [B]; lpips returns shape (B, 1, 1, 1); reduce both to scalars.
         return {
             "psnr": batch_psnr(outputs_rgb, targets_rgb).mean().item(),
@@ -174,11 +174,11 @@ class Trainer:
 
     def _save_triplet(self, inputs, outputs, targets, path):
         """Save vertically stacked [input | output | target] in sRGB for visual inspection."""
-        sensor = self.camera.sensor
-        sensor.reset_augmentation()
-        inputs_rgb = sensor.process2rgb(inputs[:, :4, :, :], in_type="rggb")
-        outputs_rgb = sensor.process2rgb(outputs[:, :4, :, :], in_type="rggb")
-        targets_rgb = sensor.process2rgb(targets[:, :4, :, :], in_type="rggb")
+        camera = self.camera
+        camera.isp.reset_augmentation()
+        inputs_rgb = camera.raw2rgb(inputs[:, :4, :, :])
+        outputs_rgb = camera.raw2rgb(outputs[:, :4, :, :])
+        targets_rgb = camera.raw2rgb(targets[:, :4, :, :])
         save_image(torch.cat([inputs_rgb, outputs_rgb, targets_rgb], dim=2), path)
 
     def train_epoch(self, epoch):

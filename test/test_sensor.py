@@ -1,7 +1,8 @@
 """
-Tests for src/sensor/ - Sensor base class and MonoSensor.
+Tests for src/sensor/ - Sensor classes, 3A controllers, and Camera capture.
 """
 
+import json
 import math
 import os
 
@@ -11,10 +12,11 @@ import torch
 from src.sensor.sensor import Sensor
 from src.sensor.mono_sensor import MonoSensor
 from src.sensor.rgb_sensor import RGBSensor
-from src.sensor.three_a.auto_exposure import AutoExposure
+from src.sensor.three_a import AutoExposure, AutoWhiteBalance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CANON_R6 = os.path.join(ROOT, "datasets", "sensors", "canon_r6.json")
+LENS = os.path.join(ROOT, "datasets", "lenses", "camera", "rf50mm_f1.8.json")
 
 
 # ===========================
@@ -347,6 +349,43 @@ class TestAutoExposure:
         assert (t, iso) == (0.01, 800.0)
 
 
+class TestAutoWhiteBalance:
+    """Test the AWB controller: it returns gains and never changes pixels."""
+
+    def test_gray_world_rgb(self):
+        """Gray world equalizes the channel means, with the green gain fixed at 1."""
+        rgb = torch.ones(2, 3, 4, 4) * torch.tensor([0.25, 0.5, 0.2]).view(1, 3, 1, 1)
+        awb = AutoWhiteBalance(method="gray_world")
+        gains = awb(rgb)
+        assert gains.shape == (2, 3)
+        assert torch.allclose(gains, torch.tensor([[2.0, 1.0, 2.5]]).expand(2, 3), atol=1e-4)
+        assert torch.equal(awb.last_gains, gains)
+
+    def test_gray_world_bayer_bggr(self):
+        """Gray world on a BGGR mosaic averages each color's samples."""
+        bayer = torch.zeros(1, 1, 4, 4)
+        bayer[..., 0::2, 0::2] = 0.2  # B
+        bayer[..., 0::2, 1::2] = 0.5  # G
+        bayer[..., 1::2, 0::2] = 0.5  # G
+        bayer[..., 1::2, 1::2] = 0.25  # R
+        gains = AutoWhiteBalance(method="gray_world", bayer_pattern="bggr")(bayer)
+        assert torch.allclose(gains, torch.tensor([[2.0, 1.0, 2.5]]), atol=1e-4)
+
+    def test_manual(self):
+        """Manual mode returns the given gains for every sample, and needs gains."""
+        awb = AutoWhiteBalance(method="manual")
+        gains = awb(torch.zeros(3, 3, 2, 2), gains=torch.tensor([1.85, 1.0, 1.64]))
+        assert gains.shape == (3, 3)
+        assert torch.allclose(gains[2], torch.tensor([1.85, 1.0, 1.64]))
+        with pytest.raises(ValueError):
+            awb(torch.zeros(1, 3, 2, 2))
+
+    def test_unknown_method(self):
+        """An unknown method fails at construction."""
+        with pytest.raises(ValueError):
+            AutoWhiteBalance(method="naive")
+
+
 @pytest.fixture(scope="module")
 def camera():
     from src.camera import Camera
@@ -516,3 +555,76 @@ class TestFieldChannel:
         expected = 31 * 2 * camera.sensor.pixel_size / math.hypot(18.0, 12.0)
         assert (row[-1] - row[0]).item() == pytest.approx(expected, rel=1e-3)
 
+
+class TestCameraISP:
+    """Camera owns the ISP; sensors only capture raw data."""
+
+    def test_isp_paired_with_sensor(self):
+        """Each sensor type gets its matching ISP, and the sensor holds none."""
+        from src.camera import Camera
+        from src.isp import GammaISP, InvertibleISP, MonoISP
+
+        for sensor_type, isp_cls in (("rgb", InvertibleISP), ("mono", MonoISP), ("simple", GammaISP)):
+            cam = Camera(lens_file=LENS, sensor_file=CANON_R6, sensor_type=sensor_type, device="cpu")
+            assert isinstance(cam.isp, isp_cls)
+            assert not hasattr(cam.sensor, "isp")
+
+    def test_isp_from_sensor_config(self, camera):
+        """The RGB ISP reads its calibration from the sensor config file."""
+        with open(CANON_R6) as f:
+            config = json.load(f)
+        isp = camera.isp
+        assert (isp.bit, isp.black_level) == (config["bit"], config["black_level"])
+        assert isp.demosaic.bayer_pattern == camera.sensor.bayer_pattern
+        assert torch.allclose(isp.wb.white_balance, torch.tensor(config["white_balance_d50"]))
+
+    def test_one_isp_for_scene_and_wb_gains(self, camera):
+        """Augmenting camera.isp changes both the unprocessed scene and the reported gains."""
+        img = torch.rand(1, 3, 8, 8)
+        scene = camera.scene(img)
+        torch.manual_seed(0)
+        try:
+            camera.isp.sample_augmentation()
+            data = {}
+            camera.three_a(torch.full((2, 3, 8, 8), 10.0), data)
+            assert torch.equal(data["wb_gains"], camera.isp.wb.white_balance.expand(2, 3))
+            assert not torch.allclose(camera.scene(img), scene)
+        finally:
+            camera.isp.reset_augmentation()
+        assert torch.equal(camera.scene(img), scene)
+
+    def test_raw2rgb(self, camera):
+        """raw2rgb unpacks RGGB on the sensor side, then runs the ISP."""
+        rggb = torch.rand(2, 4, 8, 8)
+        rgb = camera.raw2rgb(rggb)
+        bayer = camera.sensor.rggb2bayer(rggb)
+        assert torch.equal(rgb, camera.isp(bayer))
+        assert torch.equal(camera.raw2rgb(bayer, in_type="bayer"), rgb)
+        with pytest.raises(ValueError):
+            camera.raw2rgb(rggb, in_type="rgb")
+
+
+class TestAutoFocus:
+    """Camera applies the focus distance picked by AF."""
+
+    def test_manual_focus(self):
+        """Focusing closer moves the sensor plane back."""
+        from src.camera import Camera
+
+        default = Camera(lens_file=LENS, sensor_file=CANON_R6, device="cpu")
+        near = Camera(lens_file=LENS, sensor_file=CANON_R6, device="cpu", af={"foc_dist": -1000.0})
+        assert float(near.lens.d_sensor) > float(default.lens.d_sensor)
+
+    def test_refocus_only_on_change(self, monkeypatch):
+        """The lens is refocused only when the AF distance changes."""
+        from src.camera import Camera
+
+        cam = Camera(lens_file=LENS, sensor_file=CANON_R6, device="cpu", af={"foc_dist": -2000.0})
+        calls = []
+        monkeypatch.setattr(cam.lens, "refocus", lambda foc_dist: calls.append(foc_dist))
+        cam.auto_focus()
+        assert calls == []
+        cam.af.foc_dist = -5000.0
+        cam.auto_focus()
+        cam.auto_focus()
+        assert calls == [-5000.0]

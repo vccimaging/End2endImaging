@@ -10,12 +10,11 @@ from .denoise import Denoise
 from .gamma_correction import GammaCorrection
 from .lens_shading import LensShadingCorrection
 from .tone_mapping import ToneMapping
-from .white_balance import AutoWhiteBalance
-from .pipeline import InvertibleISP, OpenISP, SimpleISP
+from .white_balance import WhiteBalance
+from .pipeline import GammaISP, InvertibleISP, MonoISP, OpenISP, SimpleISP
 
 __all__ = [
     "AntiAliasingFilter",
-    "AutoWhiteBalance",
     "BlackLevelCompensation",
     "ColorCorrectionMatrix",
     "ColorSpaceConversion",
@@ -25,6 +24,9 @@ __all__ = [
     "GammaCorrection",
     "LensShadingCorrection",
     "ToneMapping",
+    "WhiteBalance",
+    "GammaISP",
+    "MonoISP",
     "SimpleISP",
     "InvertibleISP",
     "OpenISP",

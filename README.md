@@ -126,7 +126,7 @@ End2endImaging/
 ├── src/
 │   ├── camera.py          # Camera: composes lens + sensor into a differentiable pipeline
 │   ├── deeplens/          # Differentiable optics (lens models, surfaces, ray tracing)
-│   ├── sensor/            # Sensor simulation (Bayer CFA, noise) and 3A
+│   ├── sensor/            # Sensor simulation (Bayer CFA, noise) and 3A (AE, AWB, AF)
 │   ├── isp/               # Classical ISP pipelines and neural ISPs (reconstruction networks)
 │   ├── vision/            # Computer vision models (depth estimation)
 │   └── trainer/           # Datasets and loss functions

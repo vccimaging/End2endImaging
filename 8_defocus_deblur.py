@@ -60,18 +60,19 @@ class Trainer:
         self._init_loss(args.get("loss", DEFAULT_LOSS_WEIGHTS))
 
     def _init_camera(self, camera_args):
-        """Initialize the camera (lens + sensor), refocused per config.
+        """Initialize the camera (lens + sensor), focused by AF per config.
 
         ``foc_dist`` is in mm, in GeoLens's negative-z object-space convention
         (``calc_sensor_plane`` ray-traces from a point source at ``depth``).
         Defaults to -10000 mm = 10 m, which matches the depth far plane; use a
         very large negative magnitude (e.g. -1.0e6) for focus-at-infinity.
         """
-        self.camera = Camera(
-            **{k: v for k, v in camera_args.items() if k != "foc_dist"}, device=self.device
-        )
         foc_dist = float(camera_args.get("foc_dist", -10000.0))
-        self.camera.lens.refocus(foc_dist=foc_dist)
+        self.camera = Camera(
+            **{k: v for k, v in camera_args.items() if k != "foc_dist"},
+            af={"foc_dist": foc_dist},
+            device=self.device,
+        )
         logger.info(f"Lens refocused to foc_dist={foc_dist:.1f} mm")
 
     def _init_depth_estimator(self, depth_args):
@@ -205,15 +206,15 @@ class Trainer:
 
     def compute_loss(self, outputs, targets):
         """Compute the weighted sum of loss terms enabled in ``self.loss_weights``."""
-        sensor = self.camera.sensor
+        camera = self.camera
         # Intentional ISP-domain augmentation: random gamma/CCM/AWB shared by outputs and targets per step.
-        sensor.sample_augmentation()
+        camera.isp.sample_augmentation()
         # Lazy: only compute the sRGB pair if any RGB-domain term is active.
         rgb_needed = any(k.startswith("rgb_") for k in self.loss_weights)
         if rgb_needed:
             # Clamp only for the gamma-bounded RGB path; raw_l1 keeps gradients on saturating pixels.
-            outputs_rgb = sensor.process2rgb(outputs.clamp(0, 1), in_type="rggb")
-            targets_rgb = sensor.process2rgb(targets, in_type="rggb")
+            outputs_rgb = camera.raw2rgb(outputs.clamp(0, 1))
+            targets_rgb = camera.raw2rgb(targets)
 
         terms = {}
         if "rgb_l1" in self.loss_weights:
@@ -230,10 +231,10 @@ class Trainer:
 
     def compute_metrics(self, outputs, targets):
         """Compute scalar PSNR / SSIM / LPIPS in sRGB space."""
-        sensor = self.camera.sensor
-        sensor.reset_augmentation()
-        outputs_rgb = sensor.process2rgb(outputs, in_type="rggb")
-        targets_rgb = sensor.process2rgb(targets, in_type="rggb")
+        camera = self.camera
+        camera.isp.reset_augmentation()
+        outputs_rgb = camera.raw2rgb(outputs)
+        targets_rgb = camera.raw2rgb(targets)
         return {
             "psnr": batch_psnr(outputs_rgb, targets_rgb).mean().item(),
             "ssim": batch_ssim(outputs_rgb, targets_rgb),
@@ -242,11 +243,11 @@ class Trainer:
 
     def _save_triplet(self, inputs, outputs, targets, path):
         """Save vertically stacked [input | output | target] in sRGB for visual inspection."""
-        sensor = self.camera.sensor
-        sensor.reset_augmentation()
-        inputs_rgb = sensor.process2rgb(inputs[:, :4, :, :], in_type="rggb")
-        outputs_rgb = sensor.process2rgb(outputs[:, :4, :, :], in_type="rggb")
-        targets_rgb = sensor.process2rgb(targets[:, :4, :, :], in_type="rggb")
+        camera = self.camera
+        camera.isp.reset_augmentation()
+        inputs_rgb = camera.raw2rgb(inputs[:, :4, :, :])
+        outputs_rgb = camera.raw2rgb(outputs[:, :4, :, :])
+        targets_rgb = camera.raw2rgb(targets[:, :4, :, :])
         save_image(torch.cat([inputs_rgb, outputs_rgb, targets_rgb], dim=2), path)
 
     def train_epoch(self, epoch):

@@ -4,9 +4,9 @@ This document outlines the file structure of the `src` package (End2endImaging).
 
 ## Top-Level
 
--   **`__init__.py`**: Package entry point. Exports `init_device()`, the optics API from `deeplens`, `Camera`, the sensor classes, and the ISP pipelines and networks. `vision` and `trainer` are not imported here; import them explicitly.
+-   **`__init__.py`**: Package entry point. Exports `init_device()`, the optics API from `deeplens`, `Camera`, the sensor classes and 3A controllers, and the ISP pipelines and networks. `vision` and `trainer` are not imported here; import them explicitly.
 
--   **`camera.py`**: `Camera` combines a lens, a sensor, and 3A into an image simulator for end-to-end training.
+-   **`camera.py`**: `Camera` combines a lens, a sensor, an ISP, and 3A into an image simulator for end-to-end training. It owns the ISP and applies the settings that 3A picks.
 
 -   **`utils.py`**: General-purpose utilities (image I/O, batch metrics like PSNR/SSIM, normalization, video creation, logging, seeding).
 
@@ -16,16 +16,17 @@ Differentiable optics: lens models (`GeoLens`, `HybridLens`, `DiffractiveLens`, 
 
 ## `sensor/`
 
-Image sensors: exposure, color filter sampling, noise, and ADC.
+Image sensors: exposure, color filter sampling, noise, and ADC. Sensors do not hold an ISP.
 
 -   `sensor.py`, `mono_sensor.py`, `rgb_sensor.py`: Sensor implementations.
--   `three_a/`: 3A controllers that choose capture settings (`AutoExposure`).
+-   `cfa.py`: Color filter array: the Bayer layout and mosaic sampling.
+-   `three_a/`: 3A controllers that choose capture settings and never modify pixels: `AutoExposure` (exposure time and ISO), `AutoWhiteBalance` (white balance gains), `AutoFocus` (focus distance).
 
 ## `isp/`
 
 Image signal processing, from raw captures to display images. See [isp/README.md](isp/README.md).
 
--   `classical/`: ISP stages (demosaic, white balance, gamma, etc.) and pipelines (`SimpleISP`, `InvertibleISP`, `OpenISP`).
+-   `classical/`: ISP stages (demosaic, white balance, gamma, etc.) and pipelines (`SimpleISP`, `InvertibleISP`, `MonoISP`, `GammaISP`, `OpenISP`).
 -   `neural/`: Neural ISPs (UNet, NAFNet, Restormer, SwinIR, DWDN).
 
 ## `vision/`
@@ -47,6 +48,6 @@ Imports inside `src/` are relative, and each subpackage may only import the ones
 
 | Module | May import |
 |---|---|
-| `deeplens`, `isp`, `vision`, `trainer`, `utils` | nothing else in `src` |
-| `sensor` | `isp` (temporary: sensors still build their own ISP) |
+| `deeplens`, `sensor`, `vision`, `trainer`, `utils` | nothing else in `src` |
+| `isp` | `sensor` (the color filter array layout and the AWB controller) |
 | `camera` | `deeplens`, `sensor`, `isp` |

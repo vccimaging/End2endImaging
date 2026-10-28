@@ -1,31 +1,27 @@
-"""RGB sensor with noise model and ISP."""
+"""RGB sensor with noise model."""
 
 import json
 
 import torch
 
+from .cfa import check_pattern, mosaic
 from .sensor import Sensor
-from ..isp.classical.pipeline import InvertibleISP
 
 
 class RGBSensor(Sensor):
-    """RGB Bayer-pattern sensor with physics-based noise model and invertible ISP.
+    """RGB Bayer-pattern sensor with physics-based noise model.
 
-    Simulates the full image-capture pipeline from linear photon counts to
-    display-ready sRGB:
+    Simulates image capture from linear camera RGB to n-bit raw data:
 
     1. **Spectral integration** – optional per-channel spectral response.
     2. **Bayer mosaic** – pixel-level colour filtering to a single-channel
-       raw image.
+       raw image (``src.sensor.cfa``).
     3. **Noise** – shot noise (signal-dependent Gaussian) + read noise
        (ISO-independent Gaussian) added to the n-bit raw data.
-    4. **ISP** (forward) – via an
-       [`InvertibleISP`][src.isp.classical.pipeline.InvertibleISP]:
-       black-level correction → white balance → colour matrix →
-       demosaicing → gamma correction.
 
-    The ISP is **invertible**: ``unprocess()`` converts sRGB back to linear
-    RGB for training data generation.
+    The ISP is separate: ``Camera`` pairs this sensor with an
+    [`InvertibleISP`][src.isp.classical.pipeline.InvertibleISP] built from the
+    same config file.
 
     Attributes:
         bit (int): ADC bit depth.
@@ -36,7 +32,6 @@ class RGBSensor(Sensor):
         readnoise_std (float): Read-noise standard deviation [DN].
         shotnoise_std_alpha (float): Shot-noise scale coefficient.
         shotnoise_std_beta (float): Shot-noise offset coefficient.
-        isp (InvertibleISP): Embedded invertible ISP pipeline.
     """
 
     def __init__(
@@ -46,9 +41,6 @@ class RGBSensor(Sensor):
         bit=10,
         black_level=64,
         bayer_pattern="rggb",
-        white_balance=(2.0, 1.0, 1.8),
-        color_matrix=None,
-        gamma_param=2.2,
         iso_base=100,
         read_noise_std=0.5,
         shot_noise_std_alpha=0.4,
@@ -59,7 +51,7 @@ class RGBSensor(Sensor):
         blue_response=None,
         exposure_calib=1.0,
     ):
-        """Initialize an RGB sensor with a physics-based noise model and invertible ISP.
+        """Initialize an RGB sensor with a physics-based noise model.
 
         Args:
             size (tuple): Sensor physical size in mm (W, H). Default (36.0, 24.0).
@@ -67,9 +59,6 @@ class RGBSensor(Sensor):
             bit (int): Bit depth. Default 10.
             black_level (int): Black level. Default 64.
             bayer_pattern (str): Bayer pattern e.g. "rggb". Default "rggb".
-            white_balance (tuple): White balance gains. Default (2.0, 1.0, 1.8).
-            color_matrix (list or Tensor): Color correction matrix.
-            gamma_param (float): Gamma correction parameter. Default 2.2.
             iso_base (int): Base ISO. Default 100.
             read_noise_std (float): Read noise std. Default 0.5.
             shot_noise_std_alpha (float): Shot noise alpha. Default 0.4.
@@ -79,13 +68,16 @@ class RGBSensor(Sensor):
             green_response (list): Green channel spectral response.
             blue_response (list): Blue channel spectral response.
             exposure_calib (float): Exposure calibration multiplier. Default 1.0.
+
+        Raises:
+            ValueError: If ``bayer_pattern`` is not one of the supported patterns.
         """
         super().__init__(size=size, res=res, exposure_calib=exposure_calib)
 
         self.bit = bit
         self.nbit_max = 2**bit - 1
         self.black_level = black_level
-        self.bayer_pattern = bayer_pattern
+        self.bayer_pattern = check_pattern(bayer_pattern)
 
         # Noise parameters
         self.iso_base = iso_base
@@ -100,16 +92,6 @@ class RGBSensor(Sensor):
             self.red_response = torch.tensor(red_response) / green_sum
             self.green_response = torch.tensor(green_response) / green_sum
             self.blue_response = torch.tensor(blue_response) / green_sum
-
-        # ISP
-        self.isp = InvertibleISP(
-            bit=bit,
-            black_level=black_level,
-            bayer_pattern=bayer_pattern,
-            white_balance=white_balance,
-            color_matrix=color_matrix,
-            gamma_param=gamma_param,
-        )
 
     @classmethod
     def from_config(cls, sensor_file):
@@ -130,9 +112,6 @@ class RGBSensor(Sensor):
             bit=config["bit"],
             black_level=config["black_level"],
             bayer_pattern=config.get("bayer_pattern", "rggb"),
-            white_balance=config.get("white_balance_d50", (2.0, 1.0, 1.8)),
-            color_matrix=config.get("color_matrix_d50", None),
-            gamma_param=config.get("gamma_param", 2.2),
             iso_base=config.get("iso_base", 100),
             read_noise_std=config.get("read_noise_std", 0.5),
             shot_noise_std_alpha=config.get("shot_noise_std_alpha", 0.4),
@@ -145,7 +124,7 @@ class RGBSensor(Sensor):
         )
 
     def to(self, device):
-        """Move the sensor, ISP pipeline, and spectral-response tensors to a device.
+        """Move the sensor and its spectral-response tensors to a device.
 
         Args:
             device: Target device (e.g. ``torch.device("cuda")``).
@@ -200,34 +179,6 @@ class RGBSensor(Sensor):
 
         return img_raw
 
-    def unprocess(self, image, in_type="rgb"):
-        """Unprocess an image to unbalanced RAW RGB space.
-
-        Args:
-            image: Tensor of shape (B, 3, H, W), range [0, 1]
-            in_type: Input image type, either "rgb" or "linear_rgb"
-
-        Returns:
-            image: Tensor of shape (B, 3, H, W), range [0, 1] in raw space
-        """
-        isp = self.isp
-
-        # Inverse gamma correction
-        if in_type == "linear_rgb":
-            pass
-        elif in_type == "rgb":
-            image = isp.gamma.reverse(image)
-        else:
-            raise ValueError(f"Invalid input type: {in_type}")
-
-        # Inverse color correction matrix
-        image = isp.ccm.reverse(image)
-
-        # Inverse auto white balance
-        image = isp.awb.reverse(image)  # (B, 3, H, W), [0, 1]
-
-        return image
-
     def linrgb2raw(self, img_linrgb, quantize=True):
         """Convert linear RGB image to raw Bayer space.
 
@@ -241,7 +192,7 @@ class RGBSensor(Sensor):
         black_level = self.black_level
         bit = self.bit
 
-        bayer_float = self.isp.demosaic.reverse(img_linrgb)
+        bayer_float = mosaic(img_linrgb, self.bayer_pattern)
         bayer_nbit = bayer_float * (2**bit - 1 - black_level) + black_level
         if quantize:
             bayer_nbit = torch.round(bayer_nbit)
@@ -293,41 +244,9 @@ class RGBSensor(Sensor):
         img_raw_noisy = torch.round(img_raw_noisy)
         return img_raw_noisy
 
-    def sample_augmentation(self):
-        """Randomly sample a set of augmentation parameters for ISP modules. Used for data augmentation during training."""
-        self.isp.gamma.sample_augmentation()
-        self.isp.ccm.sample_augmentation()
-        self.isp.awb.sample_augmentation()
-
-    def reset_augmentation(self):
-        """Reset parameters for ISP modules. Used for evaluation."""
-        self.isp.gamma.reset_augmentation()
-        self.isp.ccm.reset_augmentation()
-        self.isp.awb.reset_augmentation()
-
     # ===============================
     # Packing and unpacking
     # ===============================
-    def process2rgb(self, image, in_type="rggb"):
-        """Process an image to a RGB image.
-
-        Args:
-            image: Tensor of shape (B, 3, H, W), range [0, 1]
-            in_type: Input image type, either "rggb" or "bayer"
-
-        Returns:
-            image: Tensor of shape (B, 3, H, W), range [0, 1]
-        """
-        # Process to RGB
-        if in_type == "rggb":
-            image = self.isp(self.rggb2bayer(image))
-        elif in_type == "bayer":
-            image = self.isp(image)
-        else:
-            raise ValueError(f"Invalid input type: {in_type}")
-
-        return image
-
     def bayer2rggb(self, bayer_nbit):
         """Convert RAW bayer image to RAW RGGB image.
 

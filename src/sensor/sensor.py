@@ -1,7 +1,8 @@
 """Minimal base sensor class.
 
-This provides the simplest sensor model: size, resolution, and gamma-only ISP.
+This provides the simplest sensor model: size, resolution, and exposure.
 For sensors with noise models and bit depth, use MonoSensor or RGBSensor.
+The ISP is separate (``src.isp``); ``Camera`` pairs this sensor with ``GammaISP``.
 
 Note: This sensor model is used in various renderers, including Blender, for
 physically-based camera simulation.
@@ -12,15 +13,13 @@ import json
 import torch
 import torch.nn as nn
 
-from ..isp.classical.gamma_correction import GammaCorrection
-
 
 class Sensor(nn.Module):
-    """Minimal image sensor with gamma-only ISP.
+    """Minimal image sensor.
 
-    The simplest sensor model: records physical size and resolution, and
-    applies only a gamma correction in the ISP forward pass.  For a sensor
-    with noise simulation and Bayer demosaicing use
+    The simplest sensor model: records physical size and resolution, and maps
+    sensor-plane illuminance to a linear raw signal with no noise or ADC.  For
+    a sensor with noise simulation and a Bayer color filter array use
     [`RGBSensor`][src.sensor.rgb_sensor.RGBSensor].
 
     Attributes:
@@ -29,7 +28,6 @@ class Sensor(nn.Module):
         pixel_size (float): Physical pixel pitch [mm], ``size[0] / res[0]``.
         exposure_calib (float): Multiplier on the ISO 12232 saturation-based
             exposure model, to match a camera's own ISO rating (SOS/REI).
-        isp (nn.Sequential): ISP pipeline (``GammaCorrection`` by default).
 
     Example:
         >>> sensor = Sensor(size=(8.0, 6.0), res=(4000, 3000))
@@ -57,11 +55,6 @@ class Sensor(nn.Module):
         # Exposure
         self.exposure_calib = exposure_calib
 
-        # ISP: gamma correction only
-        self.isp = nn.Sequential(
-            GammaCorrection(),
-        )
-
     @classmethod
     def from_config(cls, sensor_file):
         """Create a Sensor from a JSON config file.
@@ -82,7 +75,7 @@ class Sensor(nn.Module):
         )
 
     def to(self, device):
-        """Move the sensor and its ISP pipeline to a device.
+        """Move the sensor to a device.
 
         Args:
             device: Target device (e.g. ``torch.device("cuda")``).
@@ -91,7 +84,6 @@ class Sensor(nn.Module):
             Sensor: This sensor instance, for call chaining.
         """
         self.device = device
-        self.isp.to(device)
         return self
 
     # ===============================
@@ -158,18 +150,6 @@ class Sensor(nn.Module):
             img_raw: Raw image
         """
         return img_irr
-
-    def unprocess(self, img):
-        """Inverse ISP: convert sRGB image back to linear RGB.
-
-        Args:
-            img: Tensor of shape (B, C, H, W), range [0, 1] in sRGB space.
-
-        Returns:
-            img_linear: Tensor of shape (B, C, H, W), range [0, 1] in linear space.
-        """
-        # Inverse gamma correction (isp[0] is GammaCorrection)
-        return self.isp[0].reverse(img)
 
     def linrgb2raw(self, img_linear, quantize=True):
         """Convert linear RGB image to raw sensor space.

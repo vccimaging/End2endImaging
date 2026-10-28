@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ...sensor.cfa import BAYER_OFFSETS, check_pattern, mosaic
+
 
 class Demosaic(nn.Module):
     """Demosaic, or Color Filter Array (CFA).
@@ -20,22 +22,13 @@ class Demosaic(nn.Module):
 
     The interpolation kernels are pattern-independent; only the per-pixel color
     sampling masks (built from ``self.bayer_pattern``) differ between patterns.
+    The Bayer layout itself is defined by the sensor's color filter array
+    (``src.sensor.cfa``).
 
     Reference:
         [1] Malvar, He, Cutler. "High-Quality Linear Interpolation for Demosaicing
             of Bayer-Patterned Color Images", ICASSP 2004.
     """
-
-    # 2x2 Bayer tile offsets (row, col) for each color-filter position.
-    # ``gr`` is the green pixel that shares a row with red; ``gb`` is the green
-    # pixel that shares a row with blue. Red and blue always sit on opposite
-    # corners of the 2x2 tile, with the two greens on the other diagonal.
-    _BAYER_OFFSETS = {
-        "rggb": {"r": (0, 0), "gr": (0, 1), "gb": (1, 0), "b": (1, 1)},
-        "bggr": {"r": (1, 1), "gr": (1, 0), "gb": (0, 1), "b": (0, 0)},
-        "grbg": {"r": (0, 1), "gr": (0, 0), "gb": (1, 1), "b": (1, 0)},
-        "gbrg": {"r": (1, 0), "gr": (1, 1), "gb": (0, 0), "b": (0, 1)},
-    }
 
     def __init__(self, bayer_pattern="rggb", method="malvar"):
         """Initialize demosaic.
@@ -49,14 +42,7 @@ class Demosaic(nn.Module):
         """
         super().__init__()
 
-        bayer_pattern = bayer_pattern.lower()
-        if bayer_pattern not in self._BAYER_OFFSETS:
-            raise ValueError(
-                f"Unsupported bayer_pattern: {bayer_pattern!r}. "
-                f"Supported patterns: {sorted(self._BAYER_OFFSETS)}."
-            )
-
-        self.bayer_pattern = bayer_pattern
+        self.bayer_pattern = check_pattern(bayer_pattern)
         self.method = method
 
         # Pre-compute Malvar kernels if using that method
@@ -133,7 +119,7 @@ class Demosaic(nn.Module):
             ``[1, 1, H, W]`` with ones at the positions sampled by that color
             (``gr``: green in the red row, ``gb``: green in the blue row).
         """
-        offsets = self._BAYER_OFFSETS[self.bayer_pattern]
+        offsets = BAYER_OFFSETS[self.bayer_pattern]
         masks = {}
         for name, (r0, c0) in offsets.items():
             mask = torch.zeros((1, 1, H, W), device=device, dtype=dtype)
@@ -308,7 +294,8 @@ class Demosaic(nn.Module):
 
         Samples one channel per pixel according to ``self.bayer_pattern``, the
         exact inverse of the mosaicing implied by :meth:`forward` (each color is
-        re-read from the channel it was originally sampled into).
+        re-read from the channel it was originally sampled into). This is the
+        sensor's color filter sampling, ``src.sensor.cfa.mosaic``.
 
         Args:
             img (torch.Tensor): RAW RGB image, shape [3, H, W] or [B, 3, H, W], data range [0, 1].
@@ -320,39 +307,4 @@ class Demosaic(nn.Module):
             ValueError: If the input does not have 3 or 4 dimensions, or if the
                 channel dimension is not 3.
         """
-        if img.ndim == 3:
-            # Input shape: [3, H, W]
-            batch_dim = False
-            C, H, W = img.shape
-        elif img.ndim == 4:
-            # Input shape: [B, 3, H, W]
-            batch_dim = True
-            B, C, H, W = img.shape
-        else:
-            raise ValueError(
-                "Input image must have 3 or 4 dimensions corresponding to [3, H, W] or [B, 3, H, W]."
-            )
-
-        if C != 3:
-            raise ValueError("Input image must have 3 channels corresponding to RGB.")
-
-        offsets = self._BAYER_OFFSETS[self.bayer_pattern]
-        # (channel index, (row offset, col offset)) for each sampled position.
-        # R from the red channel, both greens from the green channel, B from blue.
-        samples = [
-            (0, offsets["r"]),
-            (1, offsets["gr"]),
-            (1, offsets["gb"]),
-            (2, offsets["b"]),
-        ]
-
-        if batch_dim:
-            bayer = torch.zeros((B, 1, H, W), dtype=img.dtype, device=img.device)
-            for ch, (r0, c0) in samples:
-                bayer[:, 0, r0::2, c0::2] = img[:, ch, r0::2, c0::2]
-        else:
-            bayer = torch.zeros((1, H, W), dtype=img.dtype, device=img.device)
-            for ch, (r0, c0) in samples:
-                bayer[0, r0::2, c0::2] = img[ch, r0::2, c0::2]
-
-        return bayer
+        return mosaic(img, self.bayer_pattern)

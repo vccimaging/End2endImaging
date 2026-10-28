@@ -17,7 +17,7 @@ The following ISP modules are available:
     - [Denoise](#denoise)
     - [Gamma Correction](#gamma-correction)
     - [Lens Shading Correction](#lens-shading-correction)
-    - [Auto White Balance](#auto-white-balance)
+    - [White Balance](#white-balance)
 
 ### Anti-Aliasing Filter
 
@@ -86,12 +86,12 @@ This module is intended to correct for vignetting, which is the reduction of an 
 
 **Note:** This module is not yet implemented.
 
-### Auto White Balance
+### White Balance
 
 **File:** `white_balance.py`
-**Class:** `AutoWhiteBalance`
+**Class:** `WhiteBalance`
 
-This module corrects the color balance of the image. It can be applied to either Bayer or RGB images. It supports the `gray_world` algorithm for automatic white balancing and also allows for `manual` gain adjustments. A `reverse` method is provided to undo the white balance operation.
+This module corrects the color balance of the image by multiplying each color by its gain. It can be applied to either Bayer or RGB images. The gains come from an auto white balance controller (`src.sensor.three_a.AutoWhiteBalance`, e.g. `gray_world`) when one is given, else the calibrated `white_balance` gains. A `reverse` method is provided to undo the white balance operation.
 
 ## Pipelines
 
@@ -100,5 +100,9 @@ This module corrects the color balance of the image. It can be applied to either
 Pipelines composed from the modules above. Each takes a Bayer image `[B, 1, H, W]` in digital numbers and returns RGB `[B, 3, H, W]` in `[0, 1]`.
 
 - `SimpleISP`: black level, bilinear demosaic, gray-world white balance, color matrix, gamma.
-- `InvertibleISP`: black level, Malvar demosaic, manual white balance, color matrix, gamma. Its `reverse` method inverts the full pipeline; `RGBSensor` uses it.
+- `InvertibleISP`: black level, Malvar demosaic, calibrated white balance, color matrix, gamma. `unprocess` converts sRGB back to linear camera RGB, and `reverse` inverts the full pipeline. `Camera` pairs it with `RGBSensor`.
+- `MonoISP`: black level and gamma. `Camera` pairs it with `MonoSensor`.
+- `GammaISP`: gamma only. `Camera` pairs it with the minimal `Sensor`.
 - `OpenISP`: a longer reference pipeline with dead pixel, lens shading, anti-aliasing, and denoise stages. Based on [fast-openISP](https://github.com/QiuJueqin/fast-openISP).
+
+`InvertibleISP`, `MonoISP`, and `GammaISP` have a `from_config` method that reads the same sensor JSON file as their sensor.

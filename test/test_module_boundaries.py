@@ -12,8 +12,8 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 # Top-level modules of src/ that each module may import.
 ALLOWED = {
     "deeplens": set(),
-    "sensor": {"isp"},  # Temporary: sensors still build their own ISP.
-    "isp": set(),
+    "sensor": set(),
+    "isp": {"sensor"},  # The color filter array layout and the AWB controller.
     "vision": set(),
     "trainer": set(),
     "utils": set(),

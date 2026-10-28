@@ -4,14 +4,22 @@ This file contains the following common ISP pipelines:
     1. Simple ISP
     2. Invertible ISP
     3. OpenISP
+    4. Gamma ISP and Mono ISP, the minimal ISPs of ``Sensor`` and ``MonoSensor``
+
+Pipelines whose ``from_config`` reads a sensor JSON file pair with a sensor
+type in ``Camera``: ``GammaISP`` with ``Sensor``, ``MonoISP`` with
+``MonoSensor``, ``InvertibleISP`` with ``RGBSensor``.
 
 Reference:
     [1] Architectural Analysis of a Baseline ISP Pipeline. https://link.springer.com/chapter/10.1007/978-94-017-9987-4_2.
 """
 
+import json
+
 import torch
 import torch.nn as nn
 
+from ...sensor.three_a import AutoWhiteBalance
 from .anti_alising import AntiAliasingFilter
 from .black_level import BlackLevelCompensation
 from .color_matrix import ColorCorrectionMatrix
@@ -20,9 +28,7 @@ from .demosaic import Demosaic
 from .denoise import Denoise
 from .gamma_correction import GammaCorrection
 from .lens_shading import LensShadingCorrection
-from .white_balance import AutoWhiteBalance
-
-
+from .white_balance import WhiteBalance
 
 
 class SimpleISP(nn.Module):
@@ -57,7 +63,7 @@ class SimpleISP(nn.Module):
         self.isp = nn.Sequential(
             BlackLevelCompensation(bit=bit, black_level=black_level),
             Demosaic(bayer_pattern=bayer_pattern, method="bilinear"),
-            AutoWhiteBalance(awb_method="gray_world"),
+            WhiteBalance(awb=AutoWhiteBalance(method="gray_world")),
             ColorCorrectionMatrix(ccm_matrix=color_matrix),
             GammaCorrection(gamma_param=gamma_param),
         )
@@ -77,6 +83,9 @@ class SimpleISP(nn.Module):
 
 class InvertibleISP(nn.Module):
     """Invertible and differentiable Bayer-sRGB ISP pipeline.
+
+    ``unprocess()`` converts sRGB back to linear camera RGB for training data
+    generation; ``reverse()`` goes all the way back to Bayer.
 
     Reference:
         [1] Architectural Analysis of a Baseline ISP Pipeline. https://link.springer.com/chapter/10.1007/978-94-017-9987-4_2. (page 23, 50)
@@ -114,18 +123,38 @@ class InvertibleISP(nn.Module):
 
         self.blc = BlackLevelCompensation(bit=bit, black_level=black_level)
         self.demosaic = Demosaic(bayer_pattern=bayer_pattern, method="malvar")
-        self.awb = AutoWhiteBalance(
-            awb_method="manual", white_balance=white_balance, bayer_pattern=bayer_pattern
-        )
+        self.wb = WhiteBalance(white_balance=white_balance, bayer_pattern=bayer_pattern)
         self.ccm = ColorCorrectionMatrix(ccm_matrix=color_matrix)
         self.gamma = GammaCorrection(gamma_param=gamma_param)
 
         self.isp = nn.Sequential(
             self.blc,
             self.demosaic,
-            self.awb,
+            self.wb,
             self.ccm,
             self.gamma,
+        )
+
+    @classmethod
+    def from_config(cls, sensor_file):
+        """Create an InvertibleISP from a JSON sensor config file.
+
+        Args:
+            sensor_file: Path to JSON sensor config file.
+
+        Returns:
+            InvertibleISP instance.
+        """
+        with open(sensor_file, "r") as f:
+            config = json.load(f)
+
+        return cls(
+            bit=config["bit"],
+            black_level=config["black_level"],
+            bayer_pattern=config.get("bayer_pattern", "rggb"),
+            white_balance=config.get("white_balance_d50", (2.0, 1.0, 1.8)),
+            color_matrix=config.get("color_matrix_d50", None),
+            gamma_param=config.get("gamma_param", 2.2),
         )
 
     def forward(self, bayer_nbit):
@@ -151,10 +180,158 @@ class InvertibleISP(nn.Module):
         """
         img = self.gamma.reverse(img)
         img = self.ccm.reverse(img)
-        img = self.awb.reverse(img)
+        img = self.wb.reverse(img)
         bayer = self.demosaic.reverse(img)
         bayer = self.blc.reverse(bayer)
         return bayer
+
+    def unprocess(self, image, in_type="rgb"):
+        """Unprocess an image to unbalanced linear camera RGB.
+
+        Args:
+            image: Tensor of shape (B, 3, H, W), range [0, 1]
+            in_type: Input image type, either "rgb" or "linear_rgb"
+
+        Returns:
+            image: Tensor of shape (B, 3, H, W), range [0, 1] in raw space
+        """
+        # Inverse gamma correction
+        if in_type == "linear_rgb":
+            pass
+        elif in_type == "rgb":
+            image = self.gamma.reverse(image)
+        else:
+            raise ValueError(f"Invalid input type: {in_type}")
+
+        # Inverse color correction matrix
+        image = self.ccm.reverse(image)
+
+        # Inverse white balance
+        image = self.wb.reverse(image)  # (B, 3, H, W), [0, 1]
+
+        return image
+
+    def sample_augmentation(self):
+        """Randomly sample a set of augmentation parameters for ISP modules. Used for data augmentation during training."""
+        self.gamma.sample_augmentation()
+        self.ccm.sample_augmentation()
+        self.wb.sample_augmentation()
+
+    def reset_augmentation(self):
+        """Reset parameters for ISP modules. Used for evaluation."""
+        self.gamma.reset_augmentation()
+        self.ccm.reset_augmentation()
+        self.wb.reset_augmentation()
+
+
+class GammaISP(nn.Module):
+    """Gamma-only ISP, the ISP of the minimal ``Sensor``."""
+
+    def __init__(self, gamma_param=2.2):
+        """Initialize the gamma-only ISP.
+
+        Args:
+            gamma_param (float): Gamma parameter. Default 2.2.
+        """
+        super().__init__()
+        self.gamma = GammaCorrection(gamma_param=gamma_param)
+
+    @classmethod
+    def from_config(cls, sensor_file):
+        """Create a GammaISP from a JSON sensor config file.
+
+        Args:
+            sensor_file: Path to JSON sensor config file.
+
+        Returns:
+            GammaISP instance.
+        """
+        with open(sensor_file, "r") as f:
+            config = json.load(f)
+
+        return cls(gamma_param=config.get("gamma_param", 2.2))
+
+    def forward(self, img):
+        """Apply gamma correction.
+
+        Args:
+            img: Linear image, shape (B, C, H, W), range [0, 1].
+
+        Returns:
+            img: Gamma-corrected image, shape (B, C, H, W), range [0, 1].
+        """
+        return self.gamma(img)
+
+    def unprocess(self, img):
+        """Inverse ISP: convert a gamma-corrected image back to linear space.
+
+        Args:
+            img: Tensor of shape (B, C, H, W), range [0, 1] in display space.
+
+        Returns:
+            img_linear: Tensor of shape (B, C, H, W), range [0, 1] in linear space.
+        """
+        return self.gamma.reverse(img)
+
+
+class MonoISP(nn.Module):
+    """Monochrome ISP: black level compensation and gamma, the ISP of ``MonoSensor``."""
+
+    def __init__(self, bit=10, black_level=64, gamma_param=2.2):
+        """Initialize the monochrome ISP.
+
+        Args:
+            bit (int): Bit depth of the input image. Default 10.
+            black_level (float): Black level value to subtract. Default 64.
+            gamma_param (float): Gamma parameter. Default 2.2.
+        """
+        super().__init__()
+        self.blc = BlackLevelCompensation(bit, black_level)
+        self.gamma = GammaCorrection(gamma_param=gamma_param)
+        self.isp = nn.Sequential(self.blc, self.gamma)
+
+    @classmethod
+    def from_config(cls, sensor_file):
+        """Create a MonoISP from a JSON sensor config file.
+
+        Args:
+            sensor_file: Path to JSON sensor config file.
+
+        Returns:
+            MonoISP instance.
+        """
+        with open(sensor_file, "r") as f:
+            config = json.load(f)
+
+        return cls(
+            bit=config.get("bit", 10),
+            black_level=config.get("black_level", 64),
+            gamma_param=config.get("gamma_param", 2.2),
+        )
+
+    def forward(self, img_nbit):
+        """Run black level compensation and gamma correction.
+
+        Args:
+            img_nbit: Input tensor of shape [B, 1, H, W], data range [~black_level, 2^bit-1].
+
+        Returns:
+            img: Output tensor of shape [B, 1, H, W], data range [0, 1].
+        """
+        return self.isp(img_nbit)
+
+    def unprocess(self, img):
+        """Inverse ISP: convert a gamma-corrected image back to linear space.
+
+        Only gamma is reversed; the black level applies to raw digital numbers.
+
+        Args:
+            img: Tensor of shape (B, C, H, W), range [0, 1] in display space.
+
+        Returns:
+            img_linear: Tensor of shape (B, C, H, W), range [0, 1] in linear space.
+        """
+        return self.gamma.reverse(img)
 
 
 class OpenISP(nn.Module):
@@ -216,7 +393,7 @@ class OpenISP(nn.Module):
             Denoise(method=None),
             # 3. Demosaic, process in rgb space
             Demosaic(bayer_pattern=bayer_pattern, method="bilinear"),
-            AutoWhiteBalance(awb_method="gray_world"),
+            WhiteBalance(awb=AutoWhiteBalance(method="gray_world")),
             ColorCorrectionMatrix(ccm_matrix=self.ccm_matrix),
             GammaCorrection(gamma_param=self.gamma_param),
             # 4. Convert to ycrcb space and do image enhancement

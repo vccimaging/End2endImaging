@@ -150,15 +150,27 @@ class TestRGBSensorPatternPropagation:
     """The configurable RGBSensor must honour its bayer_pattern end-to-end."""
 
     @pytest.mark.parametrize("pattern", PATTERNS)
-    def test_sensor_demosaic_uses_pattern(self, pattern, device_auto):
-        """RGBSensor wires bayer_pattern into its embedded Demosaic."""
+    def test_sensor_mosaic_uses_pattern(self, pattern, device_auto):
+        """RGBSensor samples through its CFA pattern, which Demosaic inverts."""
         from src.sensor.rgb_sensor import RGBSensor
 
-        sensor = RGBSensor(bayer_pattern=pattern)
+        sensor = RGBSensor(bayer_pattern=pattern, black_level=0)
         sensor.to(device_auto)
-        assert sensor.isp.demosaic.bayer_pattern == pattern
+        assert sensor.bayer_pattern == pattern
 
         torch.manual_seed(0)
+        demosaic = Demosaic(bayer_pattern=pattern).to(device_auto)
+        rgb = torch.rand(1, 3, 8, 8, device=device_auto)
+        bayer = sensor.linrgb2raw(rgb, quantize=False) / sensor.nbit_max
+        assert torch.allclose(bayer, demosaic.reverse(rgb), atol=1e-6)
+
         bayer = torch.rand(1, 1, 8, 8, device=device_auto)
-        rec = sensor.isp.demosaic.reverse(sensor.isp.demosaic(bayer))
+        rec = demosaic.reverse(demosaic(bayer))
         assert torch.allclose(bayer, rec, atol=1e-6)
+
+    def test_sensor_rejects_unknown_pattern(self):
+        """RGBSensor validates its pattern at construction."""
+        from src.sensor.rgb_sensor import RGBSensor
+
+        with pytest.raises(ValueError):
+            RGBSensor(bayer_pattern="rgbw")

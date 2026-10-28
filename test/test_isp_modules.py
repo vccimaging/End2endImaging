@@ -12,8 +12,9 @@ import torch
 import torch.nn as nn
 
 from src.isp.classical.gamma_correction import GammaCorrection
-from src.isp.classical.white_balance import AutoWhiteBalance
+from src.isp.classical.white_balance import WhiteBalance
 from src.isp.classical.pipeline import OpenISP
+from src.sensor.three_a import AutoWhiteBalance
 
 
 class TestOpenISPInit:
@@ -49,23 +50,31 @@ class TestGammaCorrectionAugmentationReset:
         assert torch.allclose(gamma.gamma_param, original)
 
 
-class TestAutoWhiteBalance:
-    """Test AWB Bayer-pattern handling and augmentation reset."""
+class TestWhiteBalance:
+    """Test the white balance stage: gains on Bayer and RGB input, and augmentation reset."""
 
     def test_gray_world_bayer_bggr(self):
-        """Gray world on a BGGR mosaic equalizes channels and reports the gains."""
+        """With a gray-world AWB controller, a BGGR mosaic is equalized and the gains reported."""
         bayer = torch.zeros(1, 1, 4, 4)
         bayer[..., 0::2, 0::2] = 0.2  # B
         bayer[..., 0::2, 1::2] = 0.5  # G
         bayer[..., 1::2, 0::2] = 0.5  # G
         bayer[..., 1::2, 1::2] = 0.25  # R
-        awb = AutoWhiteBalance(awb_method="gray_world", bayer_pattern="bggr")
-        out = awb(bayer)
+        awb = AutoWhiteBalance(method="gray_world", bayer_pattern="bggr")
+        out = WhiteBalance(bayer_pattern="bggr", awb=awb)(bayer)
         assert torch.allclose(out, torch.full_like(out, 0.5), atol=1e-4)
         assert torch.allclose(awb.last_gains, torch.tensor([[2.0, 1.0, 2.5]]), atol=1e-4)
 
+    def test_calibrated_gains_rgb(self):
+        """Without a controller the calibrated gains apply, and reverse() undoes them."""
+        wb = WhiteBalance(white_balance=(2.0, 1.0, 1.8))
+        rgb = torch.rand(2, 3, 4, 4)
+        out = wb(rgb)
+        assert torch.allclose(out, rgb * torch.tensor([2.0, 1.0, 1.8]).view(1, 3, 1, 1))
+        assert torch.allclose(wb.reverse(out), rgb, atol=1e-6)
+
     def test_reset_before_sample(self):
         """reset_augmentation before sample_augmentation is a no-op."""
-        awb = AutoWhiteBalance(awb_method="manual", white_balance=(2.0, 1.0, 1.8))
-        awb.reset_augmentation()
-        assert torch.allclose(awb.white_balance, torch.tensor([2.0, 1.0, 1.8]))
+        wb = WhiteBalance(white_balance=(2.0, 1.0, 1.8))
+        wb.reset_augmentation()
+        assert torch.allclose(wb.white_balance, torch.tensor([2.0, 1.0, 1.8]))
