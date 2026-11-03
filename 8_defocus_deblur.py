@@ -215,6 +215,8 @@ class Trainer:
             # Clamp only for the gamma-bounded RGB path; raw_l1 keeps gradients on saturating pixels.
             outputs_rgb = camera.raw2rgb(outputs.clamp(0, 1))
             targets_rgb = camera.raw2rgb(targets)
+        # Restore the calibrated ISP: Camera.render unprocesses the next batch with it
+        camera.isp.reset_augmentation()
 
         terms = {}
         if "rgb_l1" in self.loss_weights:

@@ -83,3 +83,55 @@ class TestWhiteBalance:
         """An unknown method fails at construction."""
         with pytest.raises(ValueError):
             WhiteBalance(method="naive")
+
+
+class TestColorMatrixAugmentationReset:
+    """reset_augmentation() is safe before any augmentation, for the CCM and whole ISP."""
+
+    def test_reset_before_sample(self):
+        from src.isp import InvertibleISP
+
+        isp = InvertibleISP(color_matrix=[[1.5, -0.3, -0.2], [-0.2, 1.4, -0.2], [0.0, -0.4, 1.4]])
+        original = isp.ccm.ccm_matrix.clone()
+        isp.reset_augmentation()
+        assert torch.equal(isp.ccm.ccm_matrix, original)
+        isp.sample_augmentation()
+        isp.reset_augmentation()
+        assert torch.equal(isp.ccm.ccm_matrix, original)
+
+
+class TestDeadPixelCorrection:
+    """Dead pixel correction compares same-color Bayer neighbors and keeps the border."""
+
+    def mosaic_dn(self, r, g, b, size=16):
+        from src.sensor.cfa import mosaic
+
+        rgb = torch.zeros(1, 3, size, size)
+        rgb[:, 0], rgb[:, 1], rgb[:, 2] = r, g, b
+        return mosaic(rgb, "rggb") * (1023 - 64) + 64
+
+    def test_uniform_color_unchanged(self):
+        """A saturated uniform color has no dead pixels, so nothing changes, border included."""
+        from src.isp.classical.dead_pixel import DeadPixelCorrection
+
+        bayer = self.mosaic_dn(0.8, 0.1, 0.05)
+        assert torch.allclose(DeadPixelCorrection(threshold=30)(bayer), bayer)
+
+    def test_hot_pixel_corrected(self):
+        """A hot pixel is replaced by the mean of its same-color neighbors."""
+        from src.isp.classical.dead_pixel import DeadPixelCorrection
+
+        bayer = self.mosaic_dn(0.5, 0.5, 0.5)
+        hot = bayer.clone()
+        hot[0, 0, 8, 8] = 1023.0
+        out = DeadPixelCorrection(threshold=30)(hot)
+        assert torch.allclose(out, bayer, atol=1e-3)
+
+
+class TestOpenISPUniformScene:
+    """OpenISP keeps a uniform gray scene uniform, corners included."""
+
+    def test_uniform_gray(self):
+        bayer = torch.full((1, 1, 32, 32), 0.5 * (1023 - 64) + 64)
+        rgb = OpenISP()(bayer)
+        assert torch.allclose(rgb, rgb[:, :, 16:17, 16:17].expand_as(rgb), atol=1e-4)

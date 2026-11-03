@@ -57,8 +57,13 @@ class ColorCorrectionMatrix(nn.Module):
         self.ccm_matrix = self.ccm_org + torch.randn_like(self.ccm_org) * 0.01
 
     def reset_augmentation(self):
-        """Reset augmentation for evaluation."""
-        self.ccm_matrix = self.ccm_org
+        """Reset augmentation for evaluation.
+
+        No-op if no augmentation has been sampled yet, in which case
+        ``ccm_matrix`` already holds the original value.
+        """
+        if hasattr(self, "ccm_org"):
+            self.ccm_matrix = self.ccm_org
 
     def forward(self, rgb_image):
         """Color Correction Matrix. Convert RGB image to sensor color space.

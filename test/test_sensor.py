@@ -628,3 +628,102 @@ class TestAutoFocus:
         cam.auto_focus()
         cam.auto_focus()
         assert calls == [-5000.0]
+
+
+class TestCameraDevice:
+    """Camera puts every part on one device."""
+
+    def test_default_device_reaches_every_part(self, monkeypatch):
+        """With device=None, the sensor and ISP get the device Camera resolved, not None."""
+        from src.camera import Camera
+        from src.isp import InvertibleISP
+
+        seen = {}
+        for cls in (RGBSensor, InvertibleISP):
+            original = cls.to
+
+            def spy(self, device, _original=original, _name=cls.__name__):
+                seen[_name] = device
+                return _original(self, device)
+
+            monkeypatch.setattr(cls, "to", spy)
+        cam = Camera(lens_file=LENS, sensor_file=CANON_R6)
+        assert seen == {"RGBSensor": cam.device, "InvertibleISP": cam.device}
+        assert torch.device(cam.lens.device).type == torch.device(cam.device).type
+
+
+class TestCameraRenderModes:
+    """Each render mode gets the lens arguments it needs, and nothing else."""
+
+    @pytest.fixture(scope="class")
+    def small_camera(self):
+        from src.camera import Camera
+
+        cam = Camera(lens_file=LENS, sensor_file=CANON_R6, device="cpu")
+        cam.lens.set_sensor_res(sensor_res=(64, 64))
+        cam.sensor.res = (64, 64)
+        return cam
+
+    def test_ray_tracing_ignores_depth_map(self, small_camera):
+        """A depth map in data_dict (script 8 always adds one) does not reach ray tracing."""
+        data = {
+            "img": torch.rand(1, 3, 64, 64),
+            "iso": torch.tensor([200.0]),
+            "field_center": torch.zeros(1, 2),
+            "depth": torch.full((1, 1, 64, 64), 3000.0),
+        }
+        with torch.no_grad():
+            lq, _ = small_camera.render(data, render_mode="ray_tracing", output_type="rggbif")
+        assert lq.shape == (1, 6, 32, 32)
+
+    def test_unsupported_mode(self, small_camera):
+        """psf_pixel is not a render mode: render raises instead of calling the lens."""
+        data = {"img": torch.rand(1, 3, 64, 64), "iso": torch.tensor([200.0]), "field_center": torch.zeros(1, 2)}
+        with pytest.raises(NotImplementedError, match="psf_pixel"):
+            small_camera.render(data, render_mode="psf_pixel")
+
+
+class TestNonBayerSensors:
+    """Mono and simple sensors support RGB output; RGGB packing needs a Bayer sensor."""
+
+    @pytest.mark.parametrize("sensor_type", ["mono", "simple"])
+    def test_packed_output_needs_bayer(self, sensor_type):
+        from src.camera import Camera
+
+        cam = Camera(lens_file=LENS, sensor_file=CANON_R6, sensor_type=sensor_type, device="cpu")
+        data = {"img": torch.rand(1, 3, 64, 64), "iso": torch.tensor([200.0]), "field_center": torch.zeros(1, 2)}
+        with torch.no_grad():
+            lq, gt = cam.render(dict(data), output_type="rgb")
+        assert lq.shape[-2:] == (64, 64)
+        with pytest.raises(ValueError, match="Bayer sensor"):
+            cam.render(dict(data))  # default output_type="rggbif"
+        with pytest.raises(ValueError, match="Bayer sensor"):
+            cam.raw2rgb(torch.rand(1, 4, 8, 8))
+
+
+class TestSpectralResponse:
+    """Spectral input is weighted by the sensor response; camera RGB passes through."""
+
+    WAVELENGTHS = list(range(400, 710, 10))
+
+    def test_mono_sensor_accepts_rgb_and_spectral(self, device_auto):
+        n = len(self.WAVELENGTHS)
+        response = torch.linspace(0.0, 1.0, n)
+        sensor = MonoSensor(wavelengths=self.WAVELENGTHS, spectral_response=response.tolist())
+        sensor.to(device_auto)
+        rgb = torch.rand(1, 3, 8, 8, device=device_auto)
+        assert torch.allclose(sensor.response_curve(rgb), rgb.mean(dim=1, keepdim=True))
+        spectral = torch.rand(1, n, 8, 8, device=device_auto)
+        expected = (spectral * (response / response.sum()).to(device_auto).view(1, -1, 1, 1)).sum(dim=1, keepdim=True)
+        assert torch.allclose(sensor.response_curve(spectral), expected)
+
+    def test_rgb_sensor_projects_spectral_input(self, device_auto):
+        sensor = RGBSensor.from_config(CANON_R6).to(device_auto)
+        rgb = torch.rand(1, 3, 8, 8, device=device_auto)
+        no_spectral = RGBSensor.from_config(CANON_R6).to(device_auto)
+        no_spectral.wavelengths = None
+        assert torch.equal(sensor.linrgb2raw(rgb), no_spectral.linrgb2raw(rgb))
+        spectral = torch.rand(1, len(sensor.wavelengths), 8, 8, device=device_auto)
+        projected = sensor.response_curve(spectral)
+        assert projected.shape == (1, 3, 8, 8)
+        assert torch.equal(sensor.linrgb2raw(spectral), no_spectral.linrgb2raw(projected))

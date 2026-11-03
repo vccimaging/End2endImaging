@@ -386,7 +386,7 @@ class OpenISP(nn.Module):
             # 1. Sensor correction
             DeadPixelCorrection(threshold=30),
             BlackLevelCompensation(bit=bit, black_level=black_level),
-            LensShadingCorrection(shading_map=None),
+            LensShadingCorrection(shading_map=None, strength=0.0),  # no calibrated shading map
             # 2. Before demosaic, remove moiré pattern, denoise, and deblur
             AntiAliasingFilter(method=None),
             Denoise(method=None),

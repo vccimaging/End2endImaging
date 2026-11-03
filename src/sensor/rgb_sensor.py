@@ -142,8 +142,13 @@ class RGBSensor(Sensor):
     def response_curve(self, img_spectral):
         """Apply response curve to the spectral image to get the raw image.
 
+        A spectral image (one channel per sample of ``wavelengths``) is projected
+        onto the R, G, B responses. Linear camera RGB, which ``Camera`` provides,
+        passes through unchanged.
+
         Args:
-            img_spectral: Spectral image, shape (B, C, H, W), range [0, 1]
+            img_spectral: Spectral image (B, N_wavelengths, H, W) or linear camera
+                RGB (B, 3, H, W), range [0, 1]
 
         Returns:
             img_raw: Raw image, shape (B, 3, H, W), range [0, 1]
@@ -152,7 +157,7 @@ class RGBSensor(Sensor):
             [1] Spectral Sensitivity Estimation Without a Camera. ICCP 2023.
             [2] https://github.com/COLOR-Lab-Eilat/Spectral-sensitivity-estimation
         """
-        if self.wavelengths is not None:
+        if self.wavelengths is not None and img_spectral.shape[1] == len(self.wavelengths):
             img_raw = torch.zeros(
                 (
                     img_spectral.shape[0],
@@ -173,7 +178,7 @@ class RGBSensor(Sensor):
             ).sum(dim=1)
         else:
             assert img_spectral.shape[1] == 3, (
-                "No spectral response curves provided, input image must have 3 channels"
+                "Input must be linear camera RGB (3 channels) or have one channel per wavelength"
             )
             img_raw = img_spectral
 
@@ -183,7 +188,8 @@ class RGBSensor(Sensor):
         """Convert linear RGB image to raw Bayer space.
 
         Args:
-            img_linrgb: Tensor of shape (B, 3, H, W), range [0, 1]
+            img_linrgb: Linear camera RGB (B, 3, H, W), or a spectral image with
+                one channel per sample of ``wavelengths``, range [0, 1]
             quantize: Round to integer DN. Defaults to True.
 
         Returns:
@@ -192,7 +198,7 @@ class RGBSensor(Sensor):
         black_level = self.black_level
         bit = self.bit
 
-        bayer_float = mosaic(img_linrgb, self.bayer_pattern)
+        bayer_float = mosaic(self.response_curve(img_linrgb), self.bayer_pattern)
         bayer_nbit = bayer_float * (2**bit - 1 - black_level) + black_level
         if quantize:
             bayer_nbit = torch.round(bayer_nbit)

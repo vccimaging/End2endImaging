@@ -110,13 +110,17 @@ class MonoSensor(Sensor):
     def response_curve(self, img_spectral):
         """Apply spectral response curve to get a monochrome raw image.
 
+        A spectral image (one channel per sample of ``wavelengths``) is weighted
+        by the spectral response. Other input, such as the linear camera RGB that
+        ``Camera`` provides, is averaged across channels.
+
         Args:
-            img_spectral: Spectral image, (B, N_wavelengths, H, W)
+            img_spectral: Spectral image (B, N_wavelengths, H, W), or RGB (B, 3, H, W).
 
         Returns:
             img_raw: Monochrome raw image, (B, 1, H, W)
         """
-        if self.wavelengths is not None:
+        if self.wavelengths is not None and img_spectral.shape[1] == len(self.wavelengths):
             img_raw = (
                 img_spectral * self.spectral_response.view(1, -1, 1, 1)
             ).sum(dim=1, keepdim=True)

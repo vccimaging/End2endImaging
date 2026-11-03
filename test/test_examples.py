@@ -1,9 +1,11 @@
-"""Regression coverage for the task-driven lens-design example."""
+"""Regression coverage for the example scripts."""
 
 from pathlib import Path
 import runpy
+from types import SimpleNamespace
 
 from PIL import Image
+import pytest
 import torch
 import yaml
 
@@ -67,3 +69,35 @@ def test_exposure_noise_example(tmp_path, monkeypatch):
     out = tmp_path / "exposure_noise.png"
     example["main"](str(out))
     assert out.is_file()
+
+
+@pytest.mark.parametrize("script", ["7_comp_photography.py", "8_defocus_deblur.py"])
+def test_training_loss_restores_isp(script, monkeypatch):
+    """compute_loss augments the ISP for the RGB loss, then restores it for the next render."""
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(root)
+    example = runpy.run_path(str(root / script))
+    camera = example["Camera"](
+        lens_file="./datasets/lenses/camera/rf50mm_f1.8.json",
+        sensor_file="./datasets/sensors/canon_r6.json",
+        device="cpu",
+    )
+    isp = camera.isp
+    before = [isp.gamma.gamma_param.clone(), isp.ccm.ccm_matrix.clone(), isp.wb.white_balance.clone()]
+
+    def l1(a, b):
+        return (a - b).abs().mean()
+
+    trainer = SimpleNamespace(
+        camera=camera,
+        l1_loss=l1,
+        lpips_loss=l1,
+        loss_weights={"rgb_l1": 1.0, "rgb_perceptual": 0.5, "raw_l1": 1.0},
+    )
+    torch.manual_seed(0)
+    outputs = torch.rand(1, 4, 16, 16, requires_grad=True)
+    loss, _ = example["Trainer"].compute_loss(trainer, outputs, torch.rand(1, 4, 16, 16))
+    loss.backward()
+    assert outputs.grad is not None and outputs.grad.abs().sum() > 0
+    after = [isp.gamma.gamma_param, isp.ccm.ccm_matrix, isp.wb.white_balance]
+    assert all(torch.equal(b, a) for b, a in zip(before, after))

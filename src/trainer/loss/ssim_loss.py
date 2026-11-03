@@ -78,8 +78,11 @@ class SSIMLoss(nn.Module):
             SSIM value.
         """
         (_, channel, _, _) = img1.size()
-        window = self.window
-        window = window.to(img1.device)
+        if channel != self.channel:
+            # One window per channel, for the grouped convolutions below
+            self.channel = channel
+            self.window = self._create_window(self.window_size, channel)
+        window = self.window.to(img1.device, img1.dtype)
         
         mu1 = F.conv2d(img1, window, padding=self.window_size//2, groups=channel)
         mu2 = F.conv2d(img2, window, padding=self.window_size//2, groups=channel)

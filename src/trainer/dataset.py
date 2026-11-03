@@ -124,8 +124,11 @@ class PhotographicDataset(Dataset):
     def __len__(self):
         return len(self.img_paths)
 
-    def sample_iso(self):
+    def sample_iso(self, generator=None):
         """Sample an ISO value uniformly from the ISO range.
+
+        Args:
+            generator: Optional torch.Generator for reproducible sampling.
 
         Returns:
             A scalar float tensor with the sampled ISO value.
@@ -133,15 +136,18 @@ class PhotographicDataset(Dataset):
         iso_low, iso_high = self.iso_range
         if iso_low == iso_high:
             return torch.tensor(float(iso_low))
-        return torch.randint(iso_low, iso_high, (1,))[0].float()
+        return torch.randint(iso_low, iso_high, (1,), generator=generator)[0].float()
 
-    def sample_field(self):
+    def sample_field(self, generator=None):
         """Sample a field center from the range [-1, 1] on the x and y axes.
+
+        Args:
+            generator: Optional torch.Generator for reproducible sampling.
 
         Returns:
             A tensor of shape (2,) with the sampled (x, y) field center.
         """
-        return torch.rand(2) * 2 - 1
+        return torch.rand(2, generator=generator) * 2 - 1
 
     def __getitem__(self, idx):
         # Read a RGB image
@@ -153,10 +159,12 @@ class PhotographicDataset(Dataset):
             iso = self.sample_iso() if self.lux is None else self.iso
             field_center = self.sample_field()
         else:
-            # Test transform (we can assign fixed field value and ISO value for testing)
+            # Test transform. ISO and field are drawn from a generator seeded by the
+            # index, so each test sample is the same in every epoch and run.
             img = self.test_transform(img)
-            iso = self.sample_iso() if self.lux is None else self.iso
-            field_center = self.sample_field()
+            generator = torch.Generator().manual_seed(idx)
+            iso = self.sample_iso(generator) if self.lux is None else self.iso
+            field_center = self.sample_field(generator)
         
         data = {
             "img": img,

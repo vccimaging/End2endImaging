@@ -9,7 +9,11 @@ class DeadPixelCorrection(nn.Module):
     """Dead pixel correction (DPC).
 
     Detects and corrects dead/stuck pixels by comparing each pixel to its
-    neighbors and replacing outliers with a local mean value.
+    same-color neighbors. A pixel is defective when it differs from every
+    neighbor by more than ``threshold``, so edges and the neighbors of a dead
+    pixel are kept, and it is replaced by the neighbors' mean. In a Bayer
+    mosaic, same-color pixels sit 2 pixels apart for every pattern, so the
+    neighborhood is a ``kernel_size`` x ``kernel_size`` grid with stride 2.
 
     Note: Uses differentiable operations (mean instead of median, soft mask).
 
@@ -22,7 +26,7 @@ class DeadPixelCorrection(nn.Module):
 
         Args:
             threshold: Threshold for detecting dead pixels (as fraction of max value).
-            kernel_size: Size of the kernel for correction (must be odd).
+            kernel_size: Neighborhood size in same-color pixels (must be odd).
             soft_blend: If True, use differentiable soft blending. If False, use hard threshold.
             temperature: Temperature for soft sigmoid blending (lower = sharper transition).
         """
@@ -32,12 +36,11 @@ class DeadPixelCorrection(nn.Module):
         self.soft_blend = soft_blend
         self.temperature = temperature
 
-        # Pre-compute averaging kernel (excluding center pixel)
-        kernel = torch.ones(1, 1, self.kernel_size, self.kernel_size)
-        center = self.kernel_size // 2
-        kernel[0, 0, center, center] = 0  # Exclude center pixel
-        kernel = kernel / kernel.sum()  # Normalize
-        self.register_buffer("avg_kernel", kernel)
+        # One-hot kernels that pick each neighbor (excluding the center pixel)
+        n = self.kernel_size**2
+        kernels = torch.eye(n).view(n, 1, self.kernel_size, self.kernel_size)
+        kernels = torch.cat([kernels[: n // 2], kernels[n // 2 + 1 :]])
+        self.register_buffer("neighbor_kernels", kernels)
 
     def forward(self, bayer):
         """Dead Pixel Correction (differentiable).
@@ -48,13 +51,17 @@ class DeadPixelCorrection(nn.Module):
         Returns:
             bayer_corrected (torch.Tensor): Corrected bayer image [B, 1, H, W].
         """
-        padding = self.kernel_size // 2
+        # Same-color neighbors are 2 pixels apart; reflect padding by an even
+        # amount keeps the CFA phase at the border
+        padding = 2 * (self.kernel_size // 2)
+        bayer_pad = F.pad(bayer, (padding, padding, padding, padding), mode="reflect")
 
-        # Compute local mean (excluding center pixel) - differentiable
-        local_mean = F.conv2d(bayer, self.avg_kernel.to(bayer.dtype), padding=padding)
+        # Same-color neighbors of each pixel, [B, kernel_size**2 - 1, H, W]
+        neighbors = F.conv2d(bayer_pad, self.neighbor_kernels.to(bayer.dtype), dilation=2)
+        local_mean = neighbors.mean(dim=1, keepdim=True)
 
-        # Compute difference from local mean
-        diff = torch.abs(bayer - local_mean)
+        # Defective only if the pixel differs from every neighbor
+        diff = torch.abs(bayer - neighbors).amin(dim=1, keepdim=True)
 
         if self.soft_blend:
             # Soft differentiable blending using sigmoid

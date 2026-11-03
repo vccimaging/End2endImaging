@@ -354,6 +354,8 @@ class Camera(Renderer):
             self.isp = MonoISP.from_config(sensor_file)
         else:
             raise NotImplementedError(f"Unsupported sensor type: {sensor_type}")
+        # Use the device Renderer resolved, so None (auto) puts every part on the same device
+        device = self.device
         self.sensor.to(device)
         self.isp.to(device)
         sensor_res = self.sensor.res
@@ -411,7 +413,7 @@ class Camera(Renderer):
                 - "img": sRGB image (torch.Tensor), shape (B, 3, H, W), range [0, 1]
                 - "field_center": Normalized sensor position of each image center (x right,
                   y up), shape (B, 2), range [-1, 1] over the sensor's half-width / half-height
-                - "depth": Depth map (torch.Tensor), required for "psf_pixel" and "psf_patch_depth_interp"
+                - "depth": Depth map [mm], positive (torch.Tensor), required for "psf_patch_depth_interp"
                 - "lux" (optional): Scene illuminance [lux], shape (B,). Enables physical
                   capture: the scene mean is set by the lux level, and 3A picks the
                   capture settings. Without it, legacy mode.
@@ -424,8 +426,7 @@ class Camera(Renderer):
             render_mode (str): Rendering method for lens aberration simulation. Options:
                 - "psf_patch": Per-patch PSF convolution (default)
                 - "psf_map": Spatially-varying PSF map convolution
-                - "psf_pixel": Pixel-wise PSF rendering
-                - "ray_tracing": Full ray tracing simulation
+                - "ray_tracing": Full ray tracing simulation (GeoLens)
                 - "psf_patch_depth_interp": PSF patch with depth interpolation
             output_type (str): Output format type. Defaults to "rggbif".
 
@@ -468,15 +469,8 @@ class Camera(Renderer):
         elif render_mode == "psf_map":
             img_lq = self.lens.render(scene, method="psf_map")
 
-        elif render_mode == "psf_pixel":
-            img_lq = self.lens.render(
-                scene, method="psf_pixel", **data_dict
-            )
-
         elif render_mode == "ray_tracing":
-            img_lq = self.lens.render(
-                scene, method="ray_tracing", **data_dict
-            )
+            img_lq = self.lens.render(scene, method="ray_tracing")
 
         elif render_mode == "psf_patch_depth_interp":
             img_lq_ls = []
@@ -711,6 +705,10 @@ class Camera(Renderer):
                 - For ``"rgb"``: shape ``(B, 3, H, W)``.
                 - For ``"rggbi"`` / ``"rggbif"``: shape ``(B, C, H/2, W/2)`` where
                   ``C = 5`` or ``6`` for ``data_lq`` and ``C = 4`` for ``data_gt``.
+
+        Raises:
+            ValueError: If ``output_type`` packs RGGB and the sensor has no Bayer
+                color filter array (``sensor_type`` ``"mono"`` or ``"simple"``).
         """
         sensor = self.sensor
         device = bayer_lq.device
@@ -719,6 +717,7 @@ class Camera(Renderer):
             rgb_gt = self.isp(bayer_gt)
             rgb_lq = self.isp(bayer_lq)
             return rgb_lq, rgb_gt
+        self._require_bayer_sensor(f'output_type="{output_type}"', 'Use output_type="rgb" instead.')
 
         iso = data_dict["iso"]
         if self.iso_encoding == "log2":
@@ -758,10 +757,28 @@ class Camera(Renderer):
             torch.Tensor: RGB image, shape ``(B, 3, H, W)``, range ``[0, 1]``.
 
         Raises:
-            ValueError: If ``in_type`` is unknown.
+            ValueError: If ``in_type`` is unknown, or is ``"rggb"`` for a sensor
+                without a Bayer color filter array.
         """
         if in_type == "rggb":
+            self._require_bayer_sensor('in_type="rggb"', 'Pass raw data with in_type="bayer" instead.')
             raw = self.sensor.rggb2bayer(raw)
         elif in_type != "bayer":
             raise ValueError(f"Invalid input type: {in_type}")
         return self.isp(raw)
+
+    def _require_bayer_sensor(self, what, hint):
+        """Raise if the sensor has no Bayer color filter array to pack RGGB from.
+
+        Args:
+            what (str): The option that needs RGGB packing, for the error message.
+            hint (str): What to use instead, for the error message.
+
+        Raises:
+            ValueError: If the sensor cannot pack Bayer raw data into RGGB.
+        """
+        if not hasattr(self.sensor, "bayer2rggb"):
+            raise ValueError(
+                f"{what} packs Bayer raw data into RGGB, which needs a Bayer sensor "
+                f'(sensor_type="rgb"); {type(self.sensor).__name__} has none. {hint}'
+            )
