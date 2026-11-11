@@ -38,6 +38,8 @@ _EXPORTS = {
     "UNet": ".isp",
     "Restormer": ".isp",
     "DWDN": ".isp",
+    "NeuralISP": ".isp",
+    "Unprocess": ".isp",
 }
 
 # Subpackages, so ``import src; src.sensor`` works without importing them all.

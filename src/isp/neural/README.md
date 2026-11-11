@@ -18,4 +18,10 @@ Typical uses:
 
 ## Raw Packing
 
--   `packing.py`: `bayer2rggb` packs a Bayer raw image into 4 half-resolution channels in [0, 1], by position in each 2x2 tile, using the black and white levels from the sensor's `raw_format`. `rggb2bayer` is its inverse, used to run the classical ISP on network outputs.
+-   `packing.py`: the network input format.
+    -   `bayer2rggb` packs a Bayer raw image into 4 half-resolution channels in [0, 1], by position in each 2x2 tile, using the black and white levels from the sensor's `raw_format`. `rggb2bayer` is its inverse.
+    -   `pack_input` builds the network input: RGGB, then the encoded ISO (`encode_iso`: `"linear"` or `"log2"`), then for `"rggbif"` the field channel (radial image height). `input_channels` gives the (input, target) channel counts of each format. `Camera.render` packs its outputs with these, supplying the ISO and the field from the sensor geometry.
+
+## NeuralISP
+
+-   `neural_isp.py`: `NeuralISP(network, raw_format, isp, input_format)` is a raw-to-RGB neural ISP. `forward` runs the network on packed input and returns RGGB; `to_rgb` unpacks RGGB with the raw format and finishes it with the classical ISP. The network is its only submodule: `parameters()` and `state_dict()` are the network's, and the classical ISP is held by reference, so training never updates its calibration. Scripts 7 and 8 save `model.network.state_dict()`, so checkpoints are the network alone.

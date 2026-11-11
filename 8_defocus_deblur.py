@@ -26,7 +26,7 @@ from torchvision.utils import save_image
 from tqdm import tqdm
 
 from src import Camera
-from src.isp import NAFNet
+from src.isp import NAFNet, NeuralISP
 from src.trainer import PerceptualLoss, PhotographicDataset
 from src.utils import batch_psnr, batch_ssim, setup_experiment
 from src.vision import DepthAnythingV2Estimator
@@ -95,7 +95,7 @@ class Trainer:
                 f"got in_chan={net_args['in_chan']}, out_chan={net_args['out_chan']}"
             )
 
-        self.model = NAFNet(
+        network = NAFNet(
             in_chan=net_args["in_chan"],
             out_chan=net_args["out_chan"],
             width=net_args["width"],
@@ -103,10 +103,15 @@ class Trainer:
             enc_blk_nums=net_args["enc_blk_nums"],
             dec_blk_nums=net_args["dec_blk_nums"],
         ).to(self.device)
+        # Neural ISP: the network on packed raw data, finished to RGB by the camera's ISP
+        self.model = NeuralISP(
+            network, self.camera.sensor.raw_format, self.camera.isp, input_format=train_args["output_type"]
+        )
 
         if net_args.get("ckpt_path"):
+            # Checkpoints hold the network only
             state_dict = torch.load(net_args["ckpt_path"], map_location=self.device)
-            self.model.load_state_dict(state_dict.get("model", state_dict))
+            self.model.network.load_state_dict(state_dict.get("model", state_dict))
 
         self.optimizer = optim.AdamW(self.model.parameters(), lr=float(train_args["lr"]))
         total_steps = train_args["epochs"] * len(self.train_loader)
@@ -206,17 +211,17 @@ class Trainer:
 
     def compute_loss(self, outputs, targets):
         """Compute the weighted sum of loss terms enabled in ``self.loss_weights``."""
-        camera = self.camera
+        isp = self.model.isp  # the camera's ISP
         # Intentional ISP-domain augmentation: random gamma/CCM/AWB shared by outputs and targets per step.
-        camera.isp.sample_augmentation()
+        isp.sample_augmentation()
         # Lazy: only compute the sRGB pair if any RGB-domain term is active.
         rgb_needed = any(k.startswith("rgb_") for k in self.loss_weights)
         if rgb_needed:
             # Clamp only for the gamma-bounded RGB path; raw_l1 keeps gradients on saturating pixels.
-            outputs_rgb = camera.raw2rgb(outputs.clamp(0, 1))
-            targets_rgb = camera.raw2rgb(targets)
-        # Restore the calibrated ISP: Camera.render unprocesses the next batch with it
-        camera.isp.reset_augmentation()
+            outputs_rgb = self.model.to_rgb(outputs.clamp(0, 1))
+            targets_rgb = self.model.to_rgb(targets)
+        # Restore the calibrated ISP for the metrics and saved images (scenes use camera.unprocess)
+        isp.reset_augmentation()
 
         terms = {}
         if "rgb_l1" in self.loss_weights:
@@ -233,10 +238,9 @@ class Trainer:
 
     def compute_metrics(self, outputs, targets):
         """Compute scalar PSNR / SSIM / LPIPS in sRGB space."""
-        camera = self.camera
-        camera.isp.reset_augmentation()
-        outputs_rgb = camera.raw2rgb(outputs)
-        targets_rgb = camera.raw2rgb(targets)
+        self.model.isp.reset_augmentation()
+        outputs_rgb = self.model.to_rgb(outputs)
+        targets_rgb = self.model.to_rgb(targets)
         return {
             "psnr": batch_psnr(outputs_rgb, targets_rgb).mean().item(),
             "ssim": batch_ssim(outputs_rgb, targets_rgb),
@@ -245,11 +249,10 @@ class Trainer:
 
     def _save_triplet(self, inputs, outputs, targets, path):
         """Save vertically stacked [input | output | target] in sRGB for visual inspection."""
-        camera = self.camera
-        camera.isp.reset_augmentation()
-        inputs_rgb = camera.raw2rgb(inputs[:, :4, :, :])
-        outputs_rgb = camera.raw2rgb(outputs[:, :4, :, :])
-        targets_rgb = camera.raw2rgb(targets[:, :4, :, :])
+        self.model.isp.reset_augmentation()
+        inputs_rgb = self.model.to_rgb(inputs[:, :4, :, :])
+        outputs_rgb = self.model.to_rgb(outputs[:, :4, :, :])
+        targets_rgb = self.model.to_rgb(targets[:, :4, :, :])
         save_image(torch.cat([inputs_rgb, outputs_rgb, targets_rgb], dim=2), path)
 
     def train_epoch(self, epoch):
@@ -327,7 +330,7 @@ class Trainer:
         """Save full training state so a run can be resumed."""
         torch.save(
             {
-                "model": self.model.state_dict(),
+                "model": self.model.network.state_dict(),
                 "optimizer": self.optimizer.state_dict(),
                 "scheduler": self.scheduler.state_dict(),
                 "epoch": epoch,

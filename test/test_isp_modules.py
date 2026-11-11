@@ -161,3 +161,60 @@ class TestRawPacking:
 
         assert bayer2rggb(torch.rand(8, 8), 0.0, 1.0).shape == (4, 4, 4)
         assert rggb2bayer(torch.rand(4, 4, 4), 0.0, 1.0).shape == (1, 8, 8)
+
+
+class TestNeuralISP:
+    """NeuralISP owns the network, the packed format, and the finishing ISP."""
+
+    @staticmethod
+    def parts():
+        from src.isp import InvertibleISP
+        from src.sensor import RGBSensor
+
+        sensor = RGBSensor(bit=14, black_level=2048)
+        return sensor.raw_format, InvertibleISP.from_raw_format(sensor.raw_format)
+
+    def test_to_rgb_and_state(self):
+        """to_rgb unpacks with the raw format and runs the ISP; only the network is a submodule."""
+        from src.isp import NAFNet, NeuralISP, rggb2bayer
+
+        fmt, isp = self.parts()
+        network = NAFNet(in_chan=6, out_chan=4, width=8, enc_blk_nums=[1], dec_blk_nums=[1])
+        model = NeuralISP(network, fmt, isp)
+        rggb = torch.rand(1, 4, 8, 8)
+        assert torch.equal(model.to_rgb(rggb), isp(rggb2bayer(rggb, 2048, 16383)))
+        assert model(torch.rand(1, 6, 8, 8)).shape == (1, 4, 8, 8)
+        assert set(model.state_dict()) == {f"network.{k}" for k in network.state_dict()}
+        assert sum(p.numel() for p in model.parameters()) == sum(p.numel() for p in network.parameters())
+
+    def test_checks(self):
+        from src.isp import MonoISP, NeuralISP
+        from src.sensor import MonoSensor
+
+        fmt, isp = self.parts()
+        with pytest.raises(ValueError, match="input format"):
+            NeuralISP(torch.nn.Identity(), fmt, isp, input_format="rgb")
+        mono = MonoSensor().raw_format
+        with pytest.raises(ValueError, match="Bayer"):
+            NeuralISP(torch.nn.Identity(), mono, MonoISP.from_raw_format(mono))
+        network = torch.nn.Identity()
+        network.in_chan, network.out_chan = 5, 4
+        with pytest.raises(ValueError, match="rggbif"):
+            NeuralISP(network, fmt, isp, input_format="rggbif")
+        NeuralISP(network, fmt, isp, input_format="rggbi")
+
+    def test_pack_input(self):
+        """RGGB, then the encoded ISO, then the field channel."""
+        from src.isp import bayer2rggb, pack_input
+
+        fmt, _ = self.parts()
+        bayer = torch.randint(2048, 16384, (2, 1, 8, 8)).float()
+        iso = torch.tensor([100.0, 25600.0])
+        field = torch.rand(2, 4, 4)
+        packed = pack_input(bayer, fmt, iso, field, iso_encoding="log2")
+        assert torch.equal(packed[:, :4], bayer2rggb(bayer, 2048, 16383))
+        assert packed[:, 4, 0, 0].tolist() == [0.0, 1.0]
+        assert torch.equal(packed[:, 5], field)
+        assert pack_input(bayer, fmt, iso, input_format="rggbi").shape == (2, 5, 4, 4)
+        with pytest.raises(ValueError, match="field"):
+            pack_input(bayer, fmt, iso)

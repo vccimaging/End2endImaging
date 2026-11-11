@@ -97,7 +97,8 @@ class Sensor(nn.Module):
       auto exposure.
     - ``raw_format``: black level, white level, and color filter array of
       the raw data.
-    - ``res`` and ``size``: pixel resolution and physical size.
+    - ``res`` and ``size``: pixel resolution and physical size. They must be
+      settable: ``Camera.set_sensor`` assigns them.
     - ``to(device)``: move the sensor to a device.
 
     The other methods (``response_curve``, ``color_filter``, ``gains``,
@@ -106,7 +107,10 @@ class Sensor(nn.Module):
     Attributes:
         size (tuple): Physical sensor size (W, H) [mm].
         res (tuple): Pixel resolution (W, H).
-        pixel_size (float): Physical pixel pitch [mm], ``size[0] / res[0]``.
+        pixel_size (float): Physical pixel pitch [mm], ``size[0] / res[0]``;
+            follows ``size`` and ``res``. A base ISO derived from
+            ``quantum_efficiency`` is fixed at construction, and the full
+            well does not follow a later geometry change.
         exposure_calib (float): Multiplier on the ISO 12232 saturation-based
             exposure model, to match a camera's own ISO rating (SOS/REI).
         bit (int or None): ADC bit depth. ``None``: no ADC, raw in [0, 1].
@@ -178,7 +182,6 @@ class Sensor(nn.Module):
         # Sensor size and resolution
         self.size = size
         self.res = res
-        self.pixel_size = size[0] / res[0]  # mm per pixel
 
         # Exposure
         self.exposure_calib = exposure_calib
@@ -306,6 +309,11 @@ class Sensor(nn.Module):
         """
         self.device = device
         return self
+
+    @property
+    def pixel_size(self):
+        """Physical pixel pitch [mm]."""
+        return self.size[0] / self.res[0]
 
     @property
     def white_level(self):

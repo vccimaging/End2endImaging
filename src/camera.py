@@ -11,9 +11,46 @@ import math
 import torch
 import torch.nn.functional as F
 
-from .isp import bayer2rggb, rggb2bayer
+from .isp import (
+    ISO_ENCODINGS,
+    GammaISP,
+    InvertibleISP,
+    MonoISP,
+    Unprocess,
+    bayer2rggb,
+    input_channels,
+    load_isp_calibration,
+    pack_input,
+    rggb2bayer,
+)
 from .isp.classical.white_balance import gray_world_gains
+from .sensor import MonoSensor, RGBSensor, Sensor, load_sensor
 from .sensor.cfa import check_pattern
+
+# Default ISP of each sensor model, most specific first. A sensor model without
+# an entry needs Camera(isp=...).
+DEFAULT_ISPS = ((RGBSensor, InvertibleISP), (MonoSensor, MonoISP), (Sensor, GammaISP))
+
+
+def default_isp(sensor, calibration=None):
+    """Create the default ISP for a sensor, for its raw format.
+
+    Args:
+        sensor: Sensor whose raw data the ISP processes.
+        calibration (dict, optional): ISP calibration, the ``"isp"`` section of a
+            sensor config (``load_isp_calibration``). Defaults to None.
+
+    Returns:
+        nn.Module: ``InvertibleISP`` for ``RGBSensor``, ``MonoISP`` for
+            ``MonoSensor``, ``GammaISP`` for the ideal ``Sensor``.
+
+    Raises:
+        ValueError: If the sensor model has no default ISP.
+    """
+    for sensor_cls, isp_cls in DEFAULT_ISPS:
+        if isinstance(sensor, sensor_cls):
+            return isp_cls.from_raw_format(sensor.raw_format, calibration)
+    raise ValueError(f"No default ISP for {type(sensor).__name__}; pass Camera(isp=...).")
 
 
 # ===========================================
@@ -243,13 +280,14 @@ class Camera(Renderer):
     applies the settings 3A picks. Simulates the image-capture pipeline as
     separate stages:
 
-    1. **Scene**: unprocess sRGB to linear camera RGB with the ISP's inverse.
-       With a lux level, scale it to scene luminance [cd/m^2].
+    1. **Scene**: unprocess sRGB to linear camera RGB with ``unprocess``, a
+       fixed-calibration inverse ISP. With a lux level, scale it to scene
+       luminance [cd/m^2].
     2. **Optics**: auto focus sets the lens focus; PSF blur and relative
        illumination; with a lux level, lens throughput gives sensor-plane
        illuminance [lux].
     3. **3A**: auto exposure picks exposure time and ISO; auto white balance
-       reports the gains removed by unprocess.
+       reports the gains removed by ``unprocess``.
     4. **Sensor**: exposure, saturation, Bayer sampling, noise, ADC.
     5. **Pack**: network inputs and targets, or the ISP to sRGB.
 
@@ -259,10 +297,13 @@ class Camera(Renderer):
     Attributes:
         lens: Optical lens object (``GeoLens``, ``HybridLens``, etc.).
         sensor: Image sensor object (``RGBSensor``, ``MonoSensor``, etc.).
-        isp: ISP paired with the sensor type (``InvertibleISP``, ``MonoISP``,
-            ``GammaISP``), built from the same sensor config file. The single ISP
-            instance used to unprocess the scene, report white balance gains, and
-            render RGB output.
+        isp: ISP for the sensor's raw data, renders RGB output; training may
+            augment it. By default the sensor model's ISP (``default_isp``),
+            built from the sensor's raw format and the config's ``"isp"``
+            calibration section.
+        unprocess: Scene stage, sRGB to linear camera RGB (``Unprocess``). It
+            copies the ISP's calibration at construction, so augmenting ``isp``
+            does not change the scenes or the reported white balance gains.
         ri_map (torch.Tensor or None): Relative illumination map, shape (h, w),
             applied to the lens-rendered image. It spans the full sensor:
             ``ri_map[0, 0]`` is the top-left corner and ``ri_map[-1, -1]`` the
@@ -273,7 +314,7 @@ class Camera(Renderer):
         lens_transmittance (float): Lens transmittance T.
         ae (AutoExposure): Auto exposure controller.
         awb (AutoWhiteBalance): Auto white balance controller, in manual mode
-            with the ISP's calibrated gains.
+            with the gains ``unprocess`` removed.
         af (AutoFocus): Auto focus controller.
         iso_encoding (str): Network ISO channel encoding, "linear" or "log2".
     """
@@ -281,7 +322,7 @@ class Camera(Renderer):
     def __init__(
         self,
         lens_file,
-        sensor_file,
+        sensor_file=None,
         lens_type="geolens",
         sensor_type="rgb",
         device=None,
@@ -290,6 +331,9 @@ class Camera(Renderer):
         ae=None,
         af=None,
         iso_encoding="linear",
+        unprocess=None,
+        sensor=None,
+        isp=None,
     ):
         """Initialize a camera from lens and sensor configuration files.
 
@@ -297,12 +341,15 @@ class Camera(Renderer):
             lens_file (str): Path to the lens configuration file.  The
                 accepted format depends on *lens_type*: JSON for all lens
                 types; additionally ``.zmx`` / ``.seq`` for ``"geolens"``.
-            sensor_file (str): Path to a JSON sensor configuration file.
+            sensor_file (str, optional): Path to a JSON sensor configuration
+                file. Builds the sensor unless ``sensor`` is given, and gives the
+                default ISP its calibration (the ``"isp"`` section).
             lens_type (str, optional): Lens model.  One of ``"geolens"``
                 (default), ``"hybridlens"``, ``"defocuslens"``,
                 ``"diffraclens"``.
-            sensor_type (str, optional): Sensor model.  One of ``"simple"``,
-                ``"rgb"`` (default), ``"mono"``, ``"event"``.
+            sensor_type (str, optional): Sensor model for ``sensor_file``, a key
+                of ``src.sensor.SENSOR_TYPES``: ``"simple"``, ``"rgb"`` (default),
+                or ``"mono"``.
             device (str or None, optional): Compute device.  Defaults to
                 ``None`` (auto-selects GPU if available).
             scene_key (float, optional): Mean scene reflectance. With a lux level,
@@ -318,11 +365,21 @@ class Camera(Renderer):
             iso_encoding (str, optional): Network ISO channel, ``"linear"``
                 (``iso / iso_scale``) or ``"log2"`` (``log2(iso / 100) / 8``, 0 at
                 ISO 100 and 1 at ISO 25600). Defaults to ``"linear"``.
+            unprocess (nn.Module, optional): Scene stage, sRGB (B, 3, H, W) to
+                linear camera RGB. Defaults to ``Unprocess.from_isp(isp)``, the
+                inverse of the ISP's calibrated gamma, color matrix, and white
+                balance.
+            sensor (Sensor, optional): Sensor to use instead of building one
+                from ``sensor_file``. Defaults to None.
+            isp (nn.Module, optional): ISP to use instead of the default for the
+                sensor (``default_isp``). Defaults to None.
 
         Raises:
             NotImplementedError: If *lens_type* or *sensor_type* is not
                 recognised.
-            ValueError: If *iso_encoding* is not recognised.
+            ValueError: If *iso_encoding* is not recognised, if neither
+                ``sensor_file`` nor ``sensor`` is given, or if the sensor has no
+                default ISP and no ``isp`` is given.
 
         Example:
             >>> cam = Camera(
@@ -334,33 +391,22 @@ class Camera(Renderer):
         """
         super().__init__(device=device)
 
-        # Sensor and its ISP, both built from the sensor config
-        if sensor_type == "simple":
-            from .isp import GammaISP
-            from .sensor import Sensor
-
-            self.sensor = Sensor.from_config(sensor_file)
-            self.isp = GammaISP.from_config(sensor_file)
-        elif sensor_type == "rgb":
-            from .isp import InvertibleISP
-            from .sensor import RGBSensor
-
-            self.sensor = RGBSensor.from_config(sensor_file)
-            self.isp = InvertibleISP.from_config(sensor_file)
-        elif sensor_type == "mono":
-            from .isp import MonoISP
-            from .sensor import MonoSensor
-
-            self.sensor = MonoSensor.from_config(sensor_file)
-            self.isp = MonoISP.from_config(sensor_file)
-        else:
-            raise NotImplementedError(f"Unsupported sensor type: {sensor_type}")
+        # Sensor, then the ISP for its raw format. The ISP's calibration is its
+        # own section of the sensor config.
+        if sensor is None:
+            if sensor_file is None:
+                raise ValueError("Camera needs sensor_file or sensor.")
+            sensor = load_sensor(sensor_file, sensor_type)
+        if isp is None:
+            calibration = load_isp_calibration(sensor_file) if sensor_file is not None else None
+            isp = default_isp(sensor, calibration)
+        if unprocess is None:
+            unprocess = Unprocess.from_isp(isp)
         # Use the device Renderer resolved, so None (auto) puts every part on the same device
         device = self.device
-        self.sensor.to(device)
-        self.isp.to(device)
-        sensor_res = self.sensor.res
-        sensor_size = self.sensor.size
+        self.sensor = sensor.to(device)
+        self.isp = isp.to(device)
+        self.unprocess = unprocess.to(device)
 
         # Lens
         if lens_type == "geolens":
@@ -381,7 +427,7 @@ class Camera(Renderer):
             self.lens = DiffractiveLens(lens_file, device=device)
         else:
             raise NotImplementedError(f"Unsupported lens type: {lens_type}")
-        self.lens.set_sensor(sensor_res=sensor_res, sensor_size=sensor_size)
+        self.set_sensor(res=self.sensor.res, size=self.sensor.size)
 
         # Relative illumination slot, see `apply_relative_illumination`
         self.ri_map = None
@@ -394,7 +440,7 @@ class Camera(Renderer):
         self.af = AutoFocus(**(af or {}))
         self._foc_dist = None  # focus distance last applied to the lens
         self.auto_focus()
-        if iso_encoding not in ("linear", "log2"):
+        if iso_encoding not in ISO_ENCODINGS:
             raise ValueError(f"Unknown iso_encoding: {iso_encoding}")
         self.iso_encoding = iso_encoding
 
@@ -545,7 +591,7 @@ class Camera(Renderer):
             torch.Tensor: Linear camera RGB, or luminance [cd/m^2] with ``lux``,
                 shape (B, C, H, W).
         """
-        scene = self.isp.unprocess(img)
+        scene = self.unprocess(img)
         if lux is None:
             return scene
         lux = torch.as_tensor(lux, dtype=scene.dtype, device=scene.device).reshape(-1, 1, 1, 1)
@@ -579,7 +625,7 @@ class Camera(Renderer):
         - AE: exposure time and ISO. Overrides in ``data_dict`` select the mode,
           see [`AutoExposure`][src.camera.AutoExposure].
         - AWB: oracle gains, the white balance that ``unprocess`` removed
-          (the ISP's calibrated gains, ``isp.wb``).
+          (``unprocess.white_balance``, the ISP's calibrated gains).
         - AF: runs before the optics, see :meth:`auto_focus`.
 
         Args:
@@ -593,9 +639,9 @@ class Camera(Renderer):
             exposure_time=data_dict.get("exposure_time"),
             iso=data_dict.get("iso"),
         )
-        wb = getattr(self.isp, "wb", None)
-        if wb is not None:
-            data_dict["wb_gains"] = self.awb(irradiance, gains=wb.white_balance)
+        wb_gains = getattr(self.unprocess, "white_balance", None)
+        if wb_gains is not None:
+            data_dict["wb_gains"] = self.awb(irradiance, gains=wb_gains)
 
     def auto_focus(self):
         """AF: refocus the lens when the focus distance picked by ``af`` changes.
@@ -607,6 +653,27 @@ class Camera(Renderer):
         if foc_dist is not None and foc_dist != self._foc_dist:
             self.lens.refocus(foc_dist=foc_dist)
             self._foc_dist = foc_dist
+
+    def set_sensor(self, res=None, size=None):
+        """Set the sensor resolution and size; the lens follows.
+
+        The sensor holds the geometry, and the lens gets a copy for PSF and ray
+        tracing. Change it only here, so the two stay equal.
+
+        Args:
+            res (tuple, optional): Pixel resolution (W, H). Defaults to the
+                current resolution.
+            size (tuple, optional): Physical size (W, H) [mm], with the aspect
+                ratio of ``res``. Defaults to keeping the sensor diagonal, as
+                ``lens.set_sensor_res`` does.
+        """
+        res = tuple(res) if res is not None else tuple(self.sensor.res)
+        if size is None:
+            self.lens.set_sensor_res(sensor_res=res)
+        else:
+            self.lens.set_sensor(sensor_size=tuple(size), sensor_res=res)
+        self.sensor.size = tuple(self.lens.sensor_size)
+        self.sensor.res = res
 
     def apply_relative_illumination(self, img, field_center=None):
         """Scale a lens-rendered image by the relative illumination map ``ri_map``.
@@ -665,6 +732,7 @@ class Camera(Renderer):
 
         Useful to validate ``network.in_chan`` / ``out_chan`` against the
         packing layout produced by :meth:`pack_output` before model construction.
+        The layouts are defined by the neural ISP (``isp.input_channels``).
 
         Args:
             output_type (str): One of ``"rgb"``, ``"rggbi"``, ``"rggbif"``.
@@ -675,14 +743,29 @@ class Camera(Renderer):
         Raises:
             ValueError: If ``output_type`` is unknown.
         """
-        mapping = {
-            "rgb": (3, 3),
-            "rggbi": (5, 4),
-            "rggbif": (6, 4),
-        }
-        if output_type not in mapping:
-            raise ValueError(f"Unknown output_type: {output_type}")
-        return mapping[output_type]
+        return input_channels(output_type)
+
+    def field_map(self, B, H, W, field_center, stride=1, device=None, dtype=None):
+        """Radial image height of each image pixel, for the network's field channel.
+
+        Args:
+            B (int): Batch size.
+            H (int): Image height [pixels].
+            W (int): Image width [pixels].
+            field_center (torch.Tensor or None): Normalized sensor position of each
+                image center, shape (B, 2). ``None`` centers the image on the sensor.
+            stride (int, optional): Sensor pixels per image pixel, e.g. 2 for packed
+                RGGB. Defaults to 1.
+            device: Output device.
+            dtype: Output dtype.
+
+        Returns:
+            torch.Tensor: Radial image height on the physical sensor over the
+                sensor half-diagonal (0 on axis, 1 at the corners), shape (B, H, W).
+        """
+        xy = self.sensor_coords(B, H, W, field_center, stride=stride, device=device, dtype=dtype)
+        half_w, half_h = self.sensor.size[0] / 2, self.sensor.size[1] / 2
+        return torch.hypot(xy[..., 0] * half_w, xy[..., 1] * half_h) / math.hypot(half_w, half_h)
 
     def pack_output(self, bayer_lq, bayer_gt, data_dict, output_type="rggbi"):
         """Pack Bayer data into network-ready inputs and targets.
@@ -720,32 +803,29 @@ class Camera(Renderer):
             return rgb_lq, rgb_gt
         self._require_bayer_sensor(f'output_type="{output_type}"', 'Use output_type="rgb" instead.')
 
-        iso = data_dict["iso"]
-        if self.iso_encoding == "log2":
-            iso_value = torch.log2(iso / 100) / 8  # ISO 100 -> 0, ISO 25600 -> 1
-        else:
-            iso_value = iso / data_dict.get("iso_scale", 1000)
+        if output_type not in ("rggbi", "rggbif"):
+            raise NotImplementedError(f"Invalid output type: {output_type}")
 
-        fmt = sensor.raw_format
-        rggb_gt = bayer2rggb(bayer_gt, fmt.black_level, fmt.white_level)  # (B, 4, H/2, W/2), [0, 1]
-        rggb_lq = bayer2rggb(bayer_lq, fmt.black_level, fmt.white_level)
-        B, _, H, W = rggb_lq.shape
-        iso_channel = iso_value.view(-1, 1, 1, 1).repeat(1, 1, H, W)
-
-        if output_type == "rggbi":
-            return torch.cat([rggb_lq, iso_channel], dim=1), rggb_gt
-
+        # The network input format belongs to the neural ISP (isp.pack_input); the
+        # camera supplies the raw data, the ISO, and the field from the sensor geometry
+        field = None
         if output_type == "rggbif":
-            # Radial image height of each RGGB pixel (2 sensor pixels per step), on the
-            # physical sensor, normalized by the half-diagonal
-            xy = self.sensor_coords(
-                B, H, W, data_dict["field_center"], stride=2, device=device, dtype=rggb_lq.dtype
+            B, _, H, W = bayer_lq.shape
+            field = self.field_map(
+                B, H // 2, W // 2, data_dict["field_center"], stride=2, device=device, dtype=bayer_lq.dtype
             )
-            half_w, half_h = sensor.size[0] / 2, sensor.size[1] / 2
-            radius = torch.hypot(xy[..., 0] * half_w, xy[..., 1] * half_h) / math.hypot(half_w, half_h)
-            return torch.cat([rggb_lq, iso_channel, radius.unsqueeze(1)], dim=1), rggb_gt
-
-        raise NotImplementedError(f"Invalid output type: {output_type}")
+        fmt = sensor.raw_format
+        data_lq = pack_input(
+            bayer_lq,
+            fmt,
+            data_dict["iso"],
+            field,
+            input_format=output_type,
+            iso_encoding=self.iso_encoding,
+            iso_scale=data_dict.get("iso_scale", 1000),
+        )
+        rggb_gt = bayer2rggb(bayer_gt, fmt.black_level, fmt.white_level)  # (B, 4, H/2, W/2), [0, 1]
+        return data_lq, rggb_gt
 
     def raw2rgb(self, raw, in_type="rggb"):
         """Run the ISP on raw data, e.g. network outputs in packed RGGB format.

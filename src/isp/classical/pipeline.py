@@ -6,9 +6,10 @@ This file contains the following common ISP pipelines:
     3. OpenISP
     4. Gamma ISP and Mono ISP, the minimal ISPs of ``Sensor`` and ``MonoSensor``
 
-Pipelines whose ``from_config`` reads a sensor JSON file pair with a sensor
-type in ``Camera``: ``GammaISP`` with ``Sensor``, ``MonoISP`` with
-``MonoSensor``, ``InvertibleISP`` with ``RGBSensor``.
+``InvertibleISP``, ``MonoISP``, and ``GammaISP`` are the default ISPs of
+``RGBSensor``, ``MonoSensor``, and ``Sensor`` in ``Camera``. Their
+``from_raw_format`` takes the raw format from the sensor and the calibration
+from the ``"isp"`` section of the sensor config (``load_isp_calibration``).
 
 Reference:
     [1] Architectural Analysis of a Baseline ISP Pipeline. https://link.springer.com/chapter/10.1007/978-94-017-9987-4_2.
@@ -28,6 +29,28 @@ from .denoise import Denoise
 from .gamma_correction import GammaCorrection
 from .lens_shading import LensShadingCorrection
 from .white_balance import WhiteBalance
+
+# ISP calibration keys of a sensor config, in its "isp" section
+CALIBRATION_KEYS = ("white_balance_d50", "color_matrix_d50", "gamma_param")
+
+
+def load_isp_calibration(config_file):
+    """Read the ISP calibration from a sensor config file.
+
+    The calibration is the ``"isp"`` section. Older configs have the same keys
+    (``CALIBRATION_KEYS``) at the top level, which are read instead.
+
+    Args:
+        config_file (str): Path to a JSON sensor config file.
+
+    Returns:
+        dict: Calibration, e.g. ``{"white_balance_d50": [...], "color_matrix_d50": [...]}``.
+    """
+    with open(config_file, "r") as f:
+        config = json.load(f)
+    if "isp" in config:
+        return dict(config["isp"])
+    return {key: config[key] for key in CALIBRATION_KEYS if key in config}
 
 
 class SimpleISP(nn.Module):
@@ -98,6 +121,7 @@ class InvertibleISP(nn.Module):
         white_balance=(2.0, 1.0, 1.8),
         color_matrix=None,
         gamma_param=2.2,
+        white_level=None,
     ):
         """Initialize the invertible ISP pipeline.
 
@@ -110,6 +134,8 @@ class InvertibleISP(nn.Module):
             color_matrix (optional): Color correction matrix. If None, the
                 ColorCorrectionMatrix module uses its default.
             gamma_param (float): Gamma parameter. Default 2.2.
+            white_level (float, optional): Raw value at full scale. Defaults to
+                ``2**bit - 1``.
         """
         super().__init__()
 
@@ -120,7 +146,8 @@ class InvertibleISP(nn.Module):
         self.color_matrix = color_matrix
         self.gamma_param = gamma_param
 
-        self.blc = BlackLevelCompensation(bit=bit, black_level=black_level)
+        self.blc = BlackLevelCompensation(bit=bit, black_level=black_level, white_level=white_level)
+        self.white_level = self.blc.white_level
         self.demosaic = Demosaic(bayer_pattern=bayer_pattern, method="malvar")
         self.wb = WhiteBalance(white_balance=white_balance, bayer_pattern=bayer_pattern)
         self.ccm = ColorCorrectionMatrix(ccm_matrix=color_matrix)
@@ -135,25 +162,32 @@ class InvertibleISP(nn.Module):
         )
 
     @classmethod
-    def from_config(cls, sensor_file):
-        """Create an InvertibleISP from a JSON sensor config file.
+    def from_raw_format(cls, raw_format, calibration=None):
+        """Create an InvertibleISP for a sensor's raw data.
 
         Args:
-            sensor_file: Path to JSON sensor config file.
+            raw_format: The sensor's ``raw_format``: black level, white level,
+                and Bayer pattern.
+            calibration (dict, optional): ISP calibration, see
+                ``load_isp_calibration``. Missing keys use the defaults.
 
         Returns:
             InvertibleISP instance.
-        """
-        with open(sensor_file, "r") as f:
-            config = json.load(f)
 
+        Raises:
+            ValueError: If the raw data has no Bayer pattern.
+        """
+        if raw_format.bayer_pattern is None:
+            raise ValueError("InvertibleISP needs Bayer raw data; the raw format has no Bayer pattern.")
+        calibration = calibration or {}
         return cls(
-            bit=config["bit"],
-            black_level=config["black_level"],
-            bayer_pattern=config.get("bayer_pattern", "rggb"),
-            white_balance=config.get("white_balance_d50", (2.0, 1.0, 1.8)),
-            color_matrix=config.get("color_matrix_d50", None),
-            gamma_param=config.get("gamma_param", 2.2),
+            bit=None,
+            black_level=raw_format.black_level,
+            white_level=raw_format.white_level,
+            bayer_pattern=raw_format.bayer_pattern,
+            white_balance=calibration.get("white_balance_d50", (2.0, 1.0, 1.8)),
+            color_matrix=calibration.get("color_matrix_d50", None),
+            gamma_param=calibration.get("gamma_param", 2.2),
         )
 
     def forward(self, bayer_nbit):
@@ -236,19 +270,27 @@ class GammaISP(nn.Module):
         self.gamma = GammaCorrection(gamma_param=gamma_param)
 
     @classmethod
-    def from_config(cls, sensor_file):
-        """Create a GammaISP from a JSON sensor config file.
+    def from_raw_format(cls, raw_format, calibration=None):
+        """Create a GammaISP for a sensor's raw data.
 
         Args:
-            sensor_file: Path to JSON sensor config file.
+            raw_format: The sensor's ``raw_format``. GammaISP has no black level
+                compensation, so the raw data must be in [0, 1].
+            calibration (dict, optional): ISP calibration, see
+                ``load_isp_calibration``. Only ``gamma_param`` is used.
 
         Returns:
             GammaISP instance.
-        """
-        with open(sensor_file, "r") as f:
-            config = json.load(f)
 
-        return cls(gamma_param=config.get("gamma_param", 2.2))
+        Raises:
+            ValueError: If the raw data is not in [0, 1].
+        """
+        if (raw_format.black_level, raw_format.white_level) != (0, 1.0):
+            raise ValueError(
+                "GammaISP needs raw data in [0, 1], got black level "
+                f"{raw_format.black_level} and white level {raw_format.white_level}."
+            )
+        return cls(gamma_param=(calibration or {}).get("gamma_param", 2.2))
 
     def forward(self, img):
         """Apply gamma correction.
@@ -276,36 +318,38 @@ class GammaISP(nn.Module):
 class MonoISP(nn.Module):
     """Monochrome ISP: black level compensation and gamma, the ISP of ``MonoSensor``."""
 
-    def __init__(self, bit=10, black_level=64, gamma_param=2.2):
+    def __init__(self, bit=10, black_level=64, gamma_param=2.2, white_level=None):
         """Initialize the monochrome ISP.
 
         Args:
             bit (int): Bit depth of the input image. Default 10.
             black_level (float): Black level value to subtract. Default 64.
             gamma_param (float): Gamma parameter. Default 2.2.
+            white_level (float, optional): Raw value at full scale. Defaults to
+                ``2**bit - 1``.
         """
         super().__init__()
-        self.blc = BlackLevelCompensation(bit, black_level)
+        self.blc = BlackLevelCompensation(bit, black_level, white_level=white_level)
         self.gamma = GammaCorrection(gamma_param=gamma_param)
         self.isp = nn.Sequential(self.blc, self.gamma)
 
     @classmethod
-    def from_config(cls, sensor_file):
-        """Create a MonoISP from a JSON sensor config file.
+    def from_raw_format(cls, raw_format, calibration=None):
+        """Create a MonoISP for a sensor's raw data.
 
         Args:
-            sensor_file: Path to JSON sensor config file.
+            raw_format: The sensor's ``raw_format``: black level and white level.
+            calibration (dict, optional): ISP calibration, see
+                ``load_isp_calibration``. Only ``gamma_param`` is used.
 
         Returns:
             MonoISP instance.
         """
-        with open(sensor_file, "r") as f:
-            config = json.load(f)
-
         return cls(
-            bit=config.get("bit", 10),
-            black_level=config.get("black_level", 64),
-            gamma_param=config.get("gamma_param", 2.2),
+            bit=None,
+            black_level=raw_format.black_level,
+            white_level=raw_format.white_level,
+            gamma_param=(calibration or {}).get("gamma_param", 2.2),
         )
 
     def forward(self, img_nbit):

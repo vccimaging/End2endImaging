@@ -10,28 +10,30 @@ class BlackLevelCompensation(nn.Module):
     Black level compensation is a technique to subtract the black level from the image.
     """
 
-    def __init__(self, bit=10, black_level=64):
+    def __init__(self, bit=10, black_level=64, white_level=None):
         """Initialize black level compensation.
 
         Args:
             bit: Bit depth of the input image.
             black_level: Black level value.
+            white_level: Raw value at full scale. Defaults to ``2**bit - 1``.
         """
         super().__init__()
         self.bit = bit
         self.black_level = black_level
+        self.white_level = white_level if white_level is not None else 2**bit - 1
 
     def forward(self, bayer):
         """Black Level Compensation.
 
         Args:
-            bayer (torch.Tensor): Input n-bit bayer image [B, 1, H, W], data range [~black_level, 2**bit - 1].
+            bayer (torch.Tensor): Input n-bit bayer image [B, 1, H, W], data range [~black_level, white_level].
 
         Returns:
             bayer_float (torch.Tensor): Output float bayer image [B, 1, H, W], data range [0, 1].
         """
         # Subtract black level
-        bayer_float = (bayer - self.black_level) / (2**self.bit - 1 - self.black_level)
+        bayer_float = (bayer - self.black_level) / (self.white_level - self.black_level)
 
         # Clamp to [0, 1], (unnecessary)
         bayer_float = torch.clamp(bayer_float, 0.0, 1.0)
@@ -46,10 +48,9 @@ class BlackLevelCompensation(nn.Module):
             quantize: If True, round to integer values (non-differentiable).
 
         Returns:
-            bayer_nbit: Output tensor of shape [B, 1, H, W], data range [0, 2^bit-1].
+            bayer_nbit: Output tensor of shape [B, 1, H, W], data range [0, white_level].
         """
-        max_value = 2**self.bit - 1
-        bayer_nbit = bayer * (max_value - self.black_level) + self.black_level
+        bayer_nbit = bayer * (self.white_level - self.black_level) + self.black_level
         if quantize:
             # Note: torch.round() is not differentiable
             bayer_nbit = torch.round(bayer_nbit)

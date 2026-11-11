@@ -88,8 +88,10 @@ def test_training_loss_restores_isp(script, monkeypatch):
     def l1(a, b):
         return (a - b).abs().mean()
 
+    model = example["NeuralISP"](torch.nn.Identity(), camera.sensor.raw_format, camera.isp)
     trainer = SimpleNamespace(
         camera=camera,
+        model=model,
         l1_loss=l1,
         lpips_loss=l1,
         loss_weights={"rgb_l1": 1.0, "rgb_perceptual": 0.5, "raw_l1": 1.0},

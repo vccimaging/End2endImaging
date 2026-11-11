@@ -745,28 +745,98 @@ class TestCameraISP:
             assert not hasattr(cam.sensor, "isp")
 
     def test_isp_from_sensor_config(self, camera):
-        """The RGB ISP reads its calibration from the sensor config file."""
+        """The ISP takes the raw format from the sensor and its calibration from the "isp" section."""
         with open(CANON_R6) as f:
             config = json.load(f)
-        isp = camera.isp
-        assert (isp.bit, isp.black_level) == (config["bit"], config["black_level"])
-        assert isp.demosaic.bayer_pattern == camera.sensor.bayer_pattern
-        assert torch.allclose(isp.wb.white_balance, torch.tensor(config["white_balance_d50"]))
+        isp, fmt = camera.isp, camera.sensor.raw_format
+        assert (isp.black_level, isp.white_level, isp.demosaic.bayer_pattern) == (
+            fmt.black_level,
+            fmt.white_level,
+            fmt.bayer_pattern,
+        )
+        assert "white_balance_d50" not in config  # calibration lives in its own section
+        assert torch.allclose(isp.wb.white_balance, torch.tensor(config["isp"]["white_balance_d50"]))
+        assert torch.allclose(isp.ccm.ccm_matrix[:3], torch.tensor(config["isp"]["color_matrix_d50"]))
 
-    def test_one_isp_for_scene_and_wb_gains(self, camera):
-        """Augmenting camera.isp changes both the unprocessed scene and the reported gains."""
+    def test_legacy_calibration_keys(self, tmp_path):
+        """Configs with the calibration at the top level still load."""
+        from src.isp import load_isp_calibration
+
+        with open(CANON_R6) as f:
+            config = json.load(f)
+        legacy = {k: v for k, v in config.items() if k != "isp"}
+        legacy.update(config["isp"], gamma_param=2.4)
+        path = tmp_path / "legacy.json"
+        path.write_text(json.dumps(legacy))
+        assert load_isp_calibration(str(path)) == {**config["isp"], "gamma_param": 2.4}
+        assert load_isp_calibration(CANON_R6) == config["isp"]
+
+    def test_sensor_and_isp_passed_in(self):
+        """Camera takes a sensor and an ISP built elsewhere; neither needs the sensor config."""
+        from src.camera import Camera
+        from src.isp import MonoISP
+
+        sensor = MonoSensor(bit=12, black_level=256, size=(36.0, 24.0), res=(3000, 2000))
+        isp = MonoISP.from_raw_format(sensor.raw_format, {"gamma_param": 2.0})
+        cam = Camera(lens_file=LENS, sensor=sensor, isp=isp, device="cpu")
+        assert cam.sensor is sensor and cam.isp is isp
+        assert (isp.blc.black_level, isp.blc.white_level) == (256, 4095)
+        assert cam.unprocess.gamma.gamma_param.item() == 2.0
+        assert tuple(cam.lens.sensor_size) == (36.0, 24.0)
+
+        default = Camera(lens_file=LENS, sensor=sensor, device="cpu")
+        assert isinstance(default.isp, MonoISP) and default.isp.blc.white_level == 4095
+
+    def test_camera_needs_a_sensor(self):
+        from src.camera import Camera
+
+        with pytest.raises(ValueError, match="sensor_file or sensor"):
+            Camera(lens_file=LENS, device="cpu")
+        with pytest.raises(NotImplementedError, match="event"):
+            Camera(lens_file=LENS, sensor_file=CANON_R6, sensor_type="event", device="cpu")
+
+    def test_isp_from_raw_format_checks(self):
+        from src.isp import GammaISP, InvertibleISP
+
+        with pytest.raises(ValueError, match="Bayer"):
+            InvertibleISP.from_raw_format(MonoSensor().raw_format)
+        with pytest.raises(ValueError, match=r"\[0, 1\]"):
+            GammaISP.from_raw_format(RGBSensor().raw_format)
+
+    def test_isp_augmentation_leaves_scenes(self, camera):
+        """Augmenting camera.isp changes neither the scene nor the reported gains."""
         img = torch.rand(1, 3, 8, 8)
         scene = camera.scene(img)
+        calibrated = camera.isp.wb.white_balance.clone()
         torch.manual_seed(0)
         try:
             camera.isp.sample_augmentation()
+            assert not torch.equal(camera.isp.wb.white_balance, calibrated)
             data = {}
             camera.three_a(torch.full((2, 3, 8, 8), 10.0), data)
-            assert torch.equal(data["wb_gains"], camera.isp.wb.white_balance.expand(2, 3))
-            assert not torch.allclose(camera.scene(img), scene)
+            assert torch.equal(data["wb_gains"], calibrated.expand(2, 3))
+            assert torch.equal(camera.scene(img), scene)
         finally:
             camera.isp.reset_augmentation()
-        assert torch.equal(camera.scene(img), scene)
+
+    def test_unprocess_matches_isp(self, camera):
+        """The scene stage inverts the ISP's calibrated color stages."""
+        img = torch.rand(2, 3, 8, 8)
+        assert torch.equal(camera.unprocess(img), camera.isp.unprocess(img))
+        assert torch.equal(camera.unprocess.white_balance, camera.isp.wb.white_balance)
+
+    def test_custom_unprocess(self):
+        """Camera takes a custom scene stage."""
+        from src.camera import Camera
+        from src.isp import Unprocess
+
+        unprocess = Unprocess(gamma_param=1.0)
+        cam = Camera(lens_file=LENS, sensor_file=CANON_R6, device="cpu", unprocess=unprocess)
+        img = torch.rand(1, 3, 8, 8)
+        assert torch.equal(cam.scene(img), img.clip(1e-8))
+        data = {}
+        cam.three_a(torch.full((1, 3, 8, 8), 10.0), data)
+        assert "wb_gains" not in data
 
     def test_raw2rgb(self, camera):
         """raw2rgb unpacks RGGB with the sensor's raw format, then runs the ISP."""
@@ -808,6 +878,27 @@ class TestAutoFocus:
         assert calls == [-5000.0]
 
 
+class TestSensorGeometry:
+    """Camera keeps one sensor geometry: the sensor's, copied to the lens."""
+
+    def test_set_sensor(self):
+        from src.camera import Camera
+
+        cam = Camera(lens_file=LENS, sensor_file=CANON_R6, device="cpu")
+        assert (tuple(cam.lens.sensor_size), tuple(cam.lens.sensor_res)) == (tuple(cam.sensor.size), cam.sensor.res)
+
+        diagonal = math.hypot(*cam.sensor.size)
+        cam.set_sensor(res=(64, 64))  # keeps the diagonal
+        assert cam.sensor.res == cam.lens.sensor_res == (64, 64)
+        assert cam.sensor.size == tuple(cam.lens.sensor_size)
+        assert math.hypot(*cam.sensor.size) == pytest.approx(diagonal)
+        assert cam.sensor.pixel_size == pytest.approx(cam.lens.pixel_size)
+
+        cam.set_sensor(res=(300, 200), size=(6.0, 4.0))
+        assert (cam.sensor.size, cam.sensor.res) == ((6.0, 4.0), (300, 200))
+        assert cam.lens.pixel_size == pytest.approx(0.02)
+
+
 class TestCameraDevice:
     """Camera puts every part on one device."""
 
@@ -838,8 +929,7 @@ class TestCameraRenderModes:
         from src.camera import Camera
 
         cam = Camera(lens_file=LENS, sensor_file=CANON_R6, device="cpu")
-        cam.lens.set_sensor_res(sensor_res=(64, 64))
-        cam.sensor.res = (64, 64)
+        cam.set_sensor(res=(64, 64))
         return cam
 
     def test_ray_tracing_ignores_depth_map(self, small_camera):

@@ -100,9 +100,25 @@ This module corrects the color balance of the image by multiplying each color by
 Pipelines composed from the modules above. Each takes a Bayer image `[B, 1, H, W]` in digital numbers and returns RGB `[B, 3, H, W]` in `[0, 1]`.
 
 - `SimpleISP`: black level, bilinear demosaic, gray-world white balance, color matrix, gamma.
-- `InvertibleISP`: black level, Malvar demosaic, calibrated white balance, color matrix, gamma. `unprocess` converts sRGB back to linear camera RGB, and `reverse` inverts the full pipeline. `Camera` pairs it with `RGBSensor`.
-- `MonoISP`: black level and gamma. `Camera` pairs it with `MonoSensor`.
-- `GammaISP`: gamma only. `Camera` pairs it with the minimal `Sensor`.
+- `InvertibleISP`: black level, Malvar demosaic, calibrated white balance, color matrix, gamma. `unprocess` converts sRGB back to linear camera RGB, and `reverse` inverts the full pipeline. The default ISP of `RGBSensor` in `Camera`.
+- `MonoISP`: black level and gamma. The default ISP of `MonoSensor`.
+- `GammaISP`: gamma only. The default ISP of the ideal `Sensor`, whose raw data is in [0, 1].
 - `OpenISP`: a longer reference pipeline with dead pixel, lens shading, anti-aliasing, and denoise stages. Based on [fast-openISP](https://github.com/QiuJueqin/fast-openISP).
 
-`InvertibleISP`, `MonoISP`, and `GammaISP` have a `from_config` method that reads the same sensor JSON file as their sensor.
+`InvertibleISP`, `MonoISP`, and `GammaISP` have `from_raw_format(raw_format, calibration)`. The raw format (black level, white level, Bayer pattern) comes from the sensor, so the ISP holds no copy of it from the config. The calibration is the `"isp"` section of the sensor config, read by `load_isp_calibration`:
+
+```json
+"isp": {
+    "white_balance_d50": [1.85, 1.0, 1.64],
+    "color_matrix_d50": [[2.12, -1.24, 0.12], [-0.21, 1.70, -0.49], [0.05, -0.65, 1.61]],
+    "gamma_param": 2.2
+}
+```
+
+Missing keys use the defaults. Older configs with these keys at the top level still load.
+
+## Unprocess
+
+**File:** `unprocess.py`
+
+`Unprocess` turns sRGB images into linear camera RGB, the scene stage of `Camera`: it inverts gamma, then the color matrix and white balance. `Unprocess.from_isp(isp)` copies the ISP's calibrated stages, so augmenting the ISP during training (`sample_augmentation`) does not change the simulated scenes.
