@@ -5,7 +5,7 @@ import json
 import torch
 
 from .cfa import check_pattern, mosaic
-from .sensor import Sensor
+from .sensor import RawFormat, Sensor
 
 
 class RGBSensor(Sensor):
@@ -21,7 +21,8 @@ class RGBSensor(Sensor):
 
     The ISP is separate: ``Camera`` pairs this sensor with an
     [`InvertibleISP`][src.isp.classical.pipeline.InvertibleISP] built from the
-    same config file.
+    same config file. Packing the Bayer raw for a network is on the ISP side
+    too (``src.isp.bayer2rggb``), read from ``raw_format``.
 
     Attributes:
         bit (int): ADC bit depth.
@@ -139,6 +140,19 @@ class RGBSensor(Sensor):
             self.blue_response = self.blue_response.to(device)
         return self
 
+    @property
+    def raw_format(self):
+        """Format of the captured raw data: n-bit Bayer mosaic.
+
+        Returns:
+            RawFormat: Black level, ``white_level = 2**bit - 1``, and Bayer pattern.
+        """
+        return RawFormat(
+            black_level=self.black_level,
+            white_level=self.nbit_max,
+            bayer_pattern=self.bayer_pattern,
+        )
+
     def response_curve(self, img_spectral):
         """Apply response curve to the spectral image to get the raw image.
 
@@ -249,77 +263,3 @@ class RGBSensor(Sensor):
         img_raw_noisy = torch.clip(img_raw_noisy, 0.0, nbit_max)
         img_raw_noisy = torch.round(img_raw_noisy)
         return img_raw_noisy
-
-    # ===============================
-    # Packing and unpacking
-    # ===============================
-    def bayer2rggb(self, bayer_nbit):
-        """Convert RAW bayer image to RAW RGGB image.
-
-        Args:
-            bayer_nbit: Tensor of shape (B, 1, H, W), range [~black_level, 2**bit - 1]
-
-        Returns:
-            rggb: Tensor of shape (B, 3, H, W), range [0, 1]
-        """
-        black_level = self.black_level
-        bit = self.bit
-
-        if len(bayer_nbit.shape) == 2:
-            bayer_nbit = bayer_nbit.unsqueeze(0).unsqueeze(0)
-            single_image = True
-        else:
-            single_image = False
-
-        B, _, H, W = bayer_nbit.shape
-        bayer_rggb = torch.zeros(
-            (B, 4, H // 2, W // 2), dtype=bayer_nbit.dtype, device=bayer_nbit.device
-        )
-
-        bayer_rggb[:, 0, :, :] = bayer_nbit[:, 0, 0:H:2, 0:W:2]
-        bayer_rggb[:, 1, :, :] = bayer_nbit[:, 0, 0:H:2, 1:W:2]
-        bayer_rggb[:, 2, :, :] = bayer_nbit[:, 0, 1:H:2, 0:W:2]
-        bayer_rggb[:, 3, :, :] = bayer_nbit[:, 0, 1:H:2, 1:W:2]
-
-        # Data range [black_level, 2**bit - 1] -> [0, 1]
-        rggb = (bayer_rggb - black_level) / (2**bit - 1 - black_level)
-
-        if single_image:
-            rggb = rggb.squeeze(0)
-
-        return rggb
-
-    def rggb2bayer(self, rggb):
-        """Convert RGGB image to RAW Bayer.
-
-        Args:
-            rggb: Tensor of shape [4, H/2, W/2] or [B, 4, H/2, W/2], range [0, 1]
-
-        Returns:
-            bayer: Tensor of shape [1, H, W] or [B, 1, H, W], range [~black_level, 2**bit - 1]
-        """
-        black_level = self.black_level
-        bit = self.bit
-
-        if len(rggb.shape) == 3:
-            rggb = rggb.unsqueeze(0)
-            single_image = True
-        else:
-            single_image = False
-
-        B, _, H, W = rggb.shape
-        bayer = torch.zeros((B, 1, H * 2, W * 2), dtype=rggb.dtype).to(rggb.device)
-
-        bayer[:, 0, 0 : 2 * H : 2, 0 : 2 * W : 2] = rggb[:, 0, :, :]
-        bayer[:, 0, 0 : 2 * H : 2, 1 : 2 * W : 2] = rggb[:, 1, :, :]
-        bayer[:, 0, 1 : 2 * H : 2, 0 : 2 * W : 2] = rggb[:, 2, :, :]
-        bayer[:, 0, 1 : 2 * H : 2, 1 : 2 * W : 2] = rggb[:, 3, :, :]
-
-        # Data range [0, 1] -> [0, 2**bit-1]
-        # bayer = torch.round(bayer * (2**bit - 1 - black_level) + black_level)
-        bayer = bayer * (2**bit - 1 - black_level) + black_level
-
-        if single_image:
-            bayer = bayer.squeeze(0)
-
-        return bayer

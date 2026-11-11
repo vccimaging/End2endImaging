@@ -4,7 +4,7 @@ This document outlines the file structure of the `src` package (End2endImaging).
 
 ## Top-Level
 
--   **`__init__.py`**: Package entry point. Exports `init_device()`, the optics API from `deeplens`, `Camera` and the 3A controllers, the sensor classes, and the ISP pipelines and networks. `vision` and `trainer` are not imported here; import them explicitly.
+-   **`__init__.py`**: Package entry point. Exports `init_device()`, the optics API from `deeplens`, `Camera` and the 3A controllers, the sensor classes, and the ISP pipelines and networks. Exports are lazy: each name is imported from its subpackage on first use, so `import src.sensor` loads only the sensor. `vision` and `trainer` are not exported; import them explicitly.
 
 -   **`camera.py`**: `Camera` combines a lens, a sensor, an ISP, and 3A into an image simulator for end-to-end training. It owns the ISP and applies the settings that 3A picks. The 3A controllers live in the same file: `AutoExposure` (exposure time and ISO, applied to the sensor), `AutoWhiteBalance` (white balance gains, for the ISP), and `AutoFocus` (focus distance, applied to the lens). They choose settings and never modify pixels.
 
@@ -16,17 +16,30 @@ Differentiable optics: lens models (`GeoLens`, `HybridLens`, `DiffractiveLens`, 
 
 ## `sensor/`
 
-Image sensors: exposure, color filter sampling, noise, and ADC. Sensors do not hold an ISP.
+Image sensors: exposure, color filter sampling, noise, and ADC. Sensors do not hold an ISP, and the sensor package imports nothing else in `src`, so it can be developed and tested on its own.
 
 -   `sensor.py`, `mono_sensor.py`, `rgb_sensor.py`: Sensor implementations.
 -   `cfa.py`: Color filter array: the Bayer layout and mosaic sampling.
+
+`Camera` uses only this interface, defined on the base `Sensor`:
+
+| Member | Purpose |
+|---|---|
+| `capture(irradiance, exposure_time, iso)` | Sensor-plane illuminance [lux] to raw [DN] |
+| `capture_normalized(signal, iso)` | The same from a normalized signal (1.0 at full scale), without a lux level |
+| `exposure_gain(exposure_time, iso)` | Normalized signal per lux, for auto exposure |
+| `raw_format` | `RawFormat`: black level, white level, and Bayer pattern of the raw data |
+| `res`, `size` | Pixel resolution and physical size |
+| `to(device)` | Move the sensor to a device |
+
+The capture stages (`expose`, `response_curve`, `linrgb2raw`, `simu_noise`) are internal: a new sensor model can change them without touching `Camera`. Packing the raw data for a network is on the ISP side (`isp.bayer2rggb`).
 
 ## `isp/`
 
 Image signal processing, from raw captures to display images. See [isp/README.md](isp/README.md).
 
 -   `classical/`: ISP stages (demosaic, white balance, gamma, etc.) and pipelines (`SimpleISP`, `InvertibleISP`, `MonoISP`, `GammaISP`, `OpenISP`).
--   `neural/`: Neural ISPs (UNet, NAFNet, Restormer, SwinIR, DWDN).
+-   `neural/`: Neural ISPs (UNet, NAFNet, Restormer, SwinIR, DWDN), and packing Bayer raw data into network input (`bayer2rggb`, `rggb2bayer`).
 
 ## `vision/`
 
@@ -43,7 +56,7 @@ Training utilities. See [trainer/README.md](trainer/README.md).
 
 ## Module boundaries
 
-Imports inside `src/` are relative, and each subpackage may only import the ones listed below. `test/test_module_boundaries.py` enforces this.
+Imports inside `src/` are relative, and each subpackage may only import the ones listed below. `test/test_module_boundaries.py` enforces this in three ways: the import statements in each file, the modules that importing each subpackage actually loads, and the sensor members `camera.py` uses (only the interface above).
 
 | Module | May import |
 |---|---|

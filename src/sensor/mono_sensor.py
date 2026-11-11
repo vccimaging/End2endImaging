@@ -7,7 +7,7 @@ import json
 
 import torch
 
-from .sensor import Sensor
+from .sensor import RawFormat, Sensor
 
 
 class MonoSensor(Sensor):
@@ -106,6 +106,15 @@ class MonoSensor(Sensor):
         if self.wavelengths is not None:
             self.spectral_response = self.spectral_response.to(device)
         return self
+
+    @property
+    def raw_format(self):
+        """Format of the captured raw data: n-bit monochrome, no color filter array.
+
+        Returns:
+            RawFormat: Black level and ``white_level = 2**bit - 1``.
+        """
+        return RawFormat(black_level=self.black_level, white_level=self.nbit_max)
 
     def response_curve(self, img_spectral):
         """Apply spectral response curve to get a monochrome raw image.

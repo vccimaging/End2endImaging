@@ -1,13 +1,20 @@
 """
-Tests for module boundaries inside src/ - which subpackages may import which.
+Tests for module boundaries inside src/ - which subpackages may import which,
+what importing each one loads, and which sensor members camera.py uses.
 """
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
+
+# Sensor members camera.py may use: the interface in the Sensor docstring.
+# Everything else on a sensor is internal and can change without touching Camera.
+SENSOR_INTERFACE = {"capture", "capture_normalized", "exposure_gain", "raw_format", "res", "size", "to"}
 
 # Top-level modules of src/ that each module may import.
 ALLOWED = {
@@ -84,3 +91,50 @@ def test_allowed_imports(owner):
             if dep != owner and dep not in ALLOWED[owner]:
                 bad.append(f"{p.relative_to(SRC.parent)}:{lineno} imports src.{'.'.join(target[1:])}")
     assert not bad, f"{owner} may only import {sorted(ALLOWED[owner]) or 'nothing else in src'}: {bad}"
+
+
+@pytest.mark.parametrize("owner", sorted(ALLOWED))
+def test_import_loads_only_allowed(owner):
+    """Importing a module loads only it and the modules it may import.
+
+    Catches imports the static check cannot see, such as eager imports in
+    src/__init__.py. Runs in a fresh interpreter, since this test session has
+    already imported most of src.
+    """
+    code = (
+        "import importlib, sys\n"
+        f"importlib.import_module('src.{owner}')\n"
+        "print('LOADED', *sorted({n.split('.')[1] for n in sys.modules if n.startswith('src.')}))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], cwd=SRC.parent, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    loaded = set(result.stdout.strip().splitlines()[-1].split()[1:])
+    extra = loaded - {owner} - ALLOWED[owner]
+    assert not extra, f"import src.{owner} also loads {sorted(extra)}"
+
+
+def _sensor_members(path):
+    """Yield (lineno, name) for each attribute read from ``self.sensor`` or ``sensor``."""
+    for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        if not isinstance(node, ast.Attribute):
+            continue
+        value = node.value
+        is_local = isinstance(value, ast.Name) and value.id == "sensor"
+        is_member = (
+            isinstance(value, ast.Attribute)
+            and value.attr == "sensor"
+            and isinstance(value.value, ast.Name)
+            and value.value.id == "self"
+        )
+        if is_local or is_member:
+            yield node.lineno, node.attr
+
+
+def test_camera_uses_only_sensor_interface():
+    """camera.py uses only the sensor interface, so sensor internals can change freely."""
+    bad = [
+        f"src/camera.py:{lineno} uses sensor.{name}"
+        for lineno, name in _sensor_members(SRC / "camera.py")
+        if name not in SENSOR_INTERFACE
+    ]
+    assert not bad, f"camera.py may only use {sorted(SENSOR_INTERFACE)} on the sensor: {bad}"

@@ -11,6 +11,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from .isp import bayer2rggb, rggb2bayer
 from .isp.classical.white_balance import gray_world_gains
 from .sensor.cfa import check_pattern
 
@@ -514,8 +515,8 @@ class Camera(Renderer):
             bayer_gt = sensor.capture(img_gt, exposure_time, iso, noise=False)
         else:
             # Legacy: linear [0, 1] maps to the full raw range
-            bayer_gt = sensor.linrgb2raw(img_gt)  # (B, 1, H, W), [0, 2**bit - 1]
-            bayer_lq = sensor.simu_noise(sensor.linrgb2raw(img_lq), iso)
+            bayer_gt = sensor.capture_normalized(img_gt, iso, noise=False)
+            bayer_lq = sensor.capture_normalized(img_lq, iso)
 
         # -----------------------------------------------
         # Step 5: Pack output for network training
@@ -725,8 +726,9 @@ class Camera(Renderer):
         else:
             iso_value = iso / data_dict.get("iso_scale", 1000)
 
-        rggb_gt = sensor.bayer2rggb(bayer_gt)  # (B, 4, H/2, W/2), [0, 1]
-        rggb_lq = sensor.bayer2rggb(bayer_lq)  # (B, 4, H/2, W/2), [0, 1]
+        fmt = sensor.raw_format
+        rggb_gt = bayer2rggb(bayer_gt, fmt.black_level, fmt.white_level)  # (B, 4, H/2, W/2), [0, 1]
+        rggb_lq = bayer2rggb(bayer_lq, fmt.black_level, fmt.white_level)
         B, _, H, W = rggb_lq.shape
         iso_channel = iso_value.view(-1, 1, 1, 1).repeat(1, 1, H, W)
 
@@ -762,7 +764,8 @@ class Camera(Renderer):
         """
         if in_type == "rggb":
             self._require_bayer_sensor('in_type="rggb"', 'Pass raw data with in_type="bayer" instead.')
-            raw = self.sensor.rggb2bayer(raw)
+            fmt = self.sensor.raw_format
+            raw = rggb2bayer(raw, fmt.black_level, fmt.white_level)
         elif in_type != "bayer":
             raise ValueError(f"Invalid input type: {in_type}")
         return self.isp(raw)
@@ -777,7 +780,7 @@ class Camera(Renderer):
         Raises:
             ValueError: If the sensor cannot pack Bayer raw data into RGGB.
         """
-        if not hasattr(self.sensor, "bayer2rggb"):
+        if self.sensor.raw_format.bayer_pattern is None:
             raise ValueError(
                 f"{what} packs Bayer raw data into RGGB, which needs a Bayer sensor "
                 f'(sensor_type="rgb"); {type(self.sensor).__name__} has none. {hint}'

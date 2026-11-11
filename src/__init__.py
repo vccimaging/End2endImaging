@@ -7,72 +7,57 @@ Subpackages:
     vision: Computer vision models (e.g. depth estimation).
     trainer: Datasets and loss functions for training.
 
-``vision`` and ``trainer`` are not imported here, so ``import src`` does not
-pull in their dependencies; import them explicitly.
+The names below are exported lazily: each is imported from its subpackage on
+first use. So ``import src.sensor`` loads only the sensor, not the optics,
+and ``from src import Camera`` still works. ``vision`` and ``trainer`` are not
+exported; import them explicitly.
 """
 
-import torch
+import importlib
+
+# Exported name -> subpackage that defines it. Every other public name comes
+# from deeplens (optics), including ``init_device`` and the lens classes.
+_EXPORTS = {
+    "create_lens": ".deeplens.geolens_pkg",
+    # camera and 3A
+    "Camera": ".camera",
+    "AutoExposure": ".camera",
+    "AutoWhiteBalance": ".camera",
+    "AutoFocus": ".camera",
+    # sensor
+    "Sensor": ".sensor",
+    "MonoSensor": ".sensor",
+    "RGBSensor": ".sensor",
+    # isp
+    "GammaISP": ".isp",
+    "MonoISP": ".isp",
+    "SimpleISP": ".isp",
+    "InvertibleISP": ".isp",
+    "OpenISP": ".isp",
+    "NAFNet": ".isp",
+    "UNet": ".isp",
+    "Restormer": ".isp",
+    "DWDN": ".isp",
+}
+
+# Subpackages, so ``import src; src.sensor`` works without importing them all.
+_SUBPACKAGES = {"deeplens", "sensor", "isp", "camera", "vision", "trainer", "utils"}
 
 
-def init_device():
-    """Initialize and return the default compute device (CUDA, MPS, or CPU)."""
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-        device_name = torch.cuda.get_device_name(0)
-        print(f"Using CUDA: {device_name} for End2endImaging")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-        device_name = "Apple MPS"
-        print("Using MPS (Apple Silicon) for End2endImaging")
+def __getattr__(name):
+    """Import an exported name from its subpackage on first access (PEP 562)."""
+    if name == "__all__":
+        value = [*importlib.import_module(".deeplens", __name__).__all__, *_EXPORTS]
+    elif name in _SUBPACKAGES:
+        value = importlib.import_module(f".{name}", __name__)
+    elif name in _EXPORTS:
+        value = getattr(importlib.import_module(_EXPORTS[name], __name__), name)
+    elif name.startswith("__"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     else:
-        device = torch.device("cpu")
-        device_name = "CPU"
-        print("Using CPU for End2endImaging")
-    return device
-
-
-# deeplens (optics). Its __all__ includes init_device, which replaces the
-# definition above.
-from . import deeplens as _deeplens
-from .deeplens import *
-from .deeplens.geolens_pkg import create_lens
-
-# camera and 3A
-from .camera import AutoExposure, AutoFocus, AutoWhiteBalance, Camera
-
-# sensor
-from .sensor import MonoSensor, RGBSensor, Sensor
-
-# isp
-from .isp import (
-    DWDN,
-    GammaISP,
-    InvertibleISP,
-    MonoISP,
-    NAFNet,
-    OpenISP,
-    Restormer,
-    SimpleISP,
-    UNet,
-)
-
-__all__ = [
-    *_deeplens.__all__,
-    "create_lens",
-    "Camera",
-    "AutoExposure",
-    "AutoWhiteBalance",
-    "AutoFocus",
-    "Sensor",
-    "MonoSensor",
-    "RGBSensor",
-    "GammaISP",
-    "MonoISP",
-    "SimpleISP",
-    "InvertibleISP",
-    "OpenISP",
-    "NAFNet",
-    "UNet",
-    "Restormer",
-    "DWDN",
-]
+        deeplens = importlib.import_module(".deeplens", __name__)
+        if name not in deeplens.__all__:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        value = getattr(deeplens, name)
+    globals()[name] = value
+    return value

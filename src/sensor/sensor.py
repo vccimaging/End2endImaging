@@ -9,9 +9,27 @@ physically-based camera simulation.
 """
 
 import json
+from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.nn as nn
+
+
+@dataclass(frozen=True)
+class RawFormat:
+    """Format of the raw data a sensor captures, for the ISP that reads it.
+
+    Attributes:
+        black_level (float): Raw value of zero signal [DN].
+        white_level (float): Raw value at full scale [DN].
+        bayer_pattern (str or None): Bayer pattern of the color filter array,
+            e.g. ``"rggb"``. ``None`` for sensors without one.
+    """
+
+    black_level: float
+    white_level: float
+    bayer_pattern: Optional[str] = None
 
 
 class Sensor(nn.Module):
@@ -21,6 +39,23 @@ class Sensor(nn.Module):
     sensor-plane illuminance to a linear raw signal with no noise or ADC.  For
     a sensor with noise simulation and a Bayer color filter array use
     [`RGBSensor`][src.sensor.rgb_sensor.RGBSensor].
+
+    Interface: ``Camera`` uses only these members, so a new sensor model needs
+    to provide them and can change everything else freely.
+
+    - ``capture(irradiance, exposure_time, iso)``: sensor-plane illuminance
+      [lux] to raw [DN].
+    - ``capture_normalized(signal, iso)``: the same from a normalized signal
+      (1.0 at full scale), for capture without a lux level.
+    - ``exposure_gain(exposure_time, iso)``: normalized signal per lux, for
+      auto exposure.
+    - ``raw_format``: black level, white level, and color filter array of
+      the raw data.
+    - ``res`` and ``size``: pixel resolution and physical size.
+    - ``to(device)``: move the sensor to a device.
+
+    The other methods (``expose``, ``response_curve``, ``linrgb2raw``,
+    ``simu_noise``) are the capture stages; subclasses override them.
 
     Attributes:
         size (tuple): Physical sensor size (W, H) [mm].
@@ -86,6 +121,15 @@ class Sensor(nn.Module):
         self.device = device
         return self
 
+    @property
+    def raw_format(self):
+        """Format of the captured raw data: linear [0, 1], no color filter array.
+
+        Returns:
+            RawFormat: ``black_level`` 0, ``white_level`` 1, no Bayer pattern.
+        """
+        return RawFormat(black_level=0.0, white_level=1.0)
+
     # ===============================
     # Exposure
     # ===============================
@@ -136,6 +180,26 @@ class Sensor(nn.Module):
         """
         iso = torch.as_tensor(iso, dtype=irradiance.dtype, device=irradiance.device)
         raw = self.linrgb2raw(self.expose(irradiance, exposure_time, iso), quantize=not noise)
+        return self.simu_noise(raw, iso) if noise else raw
+
+    def capture_normalized(self, signal, iso, noise=True):
+        """Capture a raw image from a normalized signal, for capture without a lux level.
+
+        The signal maps linearly to the raw range, 1.0 at full scale, so ISO only
+        sets the noise level. Unlike :meth:`capture`, values above 1.0 are not
+        clipped before noise, and the clean raw image is quantized before noise
+        is added. This keeps the legacy (no lux) data that trained models used.
+
+        Args:
+            signal: Normalized raw signal, e.g. linear camera RGB, shape (B, C, H, W).
+            iso (float or Tensor): ISO, scalar or (B,).
+            noise (bool, optional): Add sensor noise. Defaults to True.
+
+        Returns:
+            img_raw: Raw image in digital numbers, e.g. Bayer (B, 1, H, W).
+        """
+        iso = torch.as_tensor(iso, dtype=signal.dtype, device=signal.device)
+        raw = self.linrgb2raw(signal)
         return self.simu_noise(raw, iso) if noise else raw
 
     def response_curve(self, img_irr):

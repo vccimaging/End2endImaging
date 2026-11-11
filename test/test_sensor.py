@@ -9,7 +9,7 @@ import os
 import pytest
 import torch
 
-from src.sensor.sensor import Sensor
+from src.sensor.sensor import RawFormat, Sensor
 from src.sensor.mono_sensor import MonoSensor
 from src.sensor.rgb_sensor import RGBSensor
 from src.camera import AutoExposure, AutoWhiteBalance
@@ -311,6 +311,48 @@ class TestExposure:
         assert img_noisy.shape == img.shape
 
 
+class TestSensorInterface:
+    """The sensor members Camera uses besides capture: raw_format and capture_normalized."""
+
+    def test_raw_format(self):
+        """Each sensor reports its black level, white level, and Bayer pattern."""
+        rgb = RGBSensor.from_config(CANON_R6)
+        assert rgb.raw_format == RawFormat(rgb.black_level, 2**rgb.bit - 1, rgb.bayer_pattern)
+        assert MonoSensor(bit=12, black_level=200).raw_format == RawFormat(200, 4095, None)
+        assert Sensor().raw_format == RawFormat(0.0, 1.0, None)
+
+    def test_raw_format_follows_attributes(self):
+        """The format is read from the sensor's current settings."""
+        sensor = RGBSensor(bit=12, black_level=256, bayer_pattern="bggr")
+        sensor.black_level = 128
+        assert sensor.raw_format == RawFormat(128, 4095, "bggr")
+
+    def test_capture_normalized_full_scale(self, device_auto):
+        """Without noise, 0 maps to the black level and 1 to the white level."""
+        sensor = RGBSensor.from_config(CANON_R6).to(device_auto)
+        fmt = sensor.raw_format
+        signal = torch.zeros(1, 3, 4, 4, device=device_auto)
+        signal[..., 0::2, :] = 1.0
+        raw = sensor.capture_normalized(signal, 100, noise=False)
+        assert raw.shape == (1, 1, 4, 4)
+        assert raw[..., 0::2, :].unique().tolist() == [fmt.white_level]
+        assert raw[..., 1::2, :].unique().tolist() == [fmt.black_level]
+
+    def test_capture_normalized_noise(self, device_auto):
+        """Noise is added to the clean raw image in whole DN, and grows with ISO."""
+        # canon_r6.json has no measured noise profile, so set one here
+        sensor = RGBSensor(bit=14, black_level=2048, read_noise_std=2.0, shot_noise_std_alpha=0.5)
+        sensor.to(device_auto)
+        signal = torch.full((1, 3, 32, 32), 0.2, device=device_auto)
+        clean = sensor.capture_normalized(signal, 100, noise=False)
+        torch.manual_seed(0)
+        low = sensor.capture_normalized(signal, 100)
+        torch.manual_seed(0)
+        high = sensor.capture_normalized(signal, 3200)
+        assert torch.equal(low, torch.round(low))
+        assert (high - clean).std() > (low - clean).std() > 0
+
+
 class TestAutoExposure:
     """Test the AE controller modes."""
 
@@ -594,10 +636,13 @@ class TestCameraISP:
         assert torch.equal(camera.scene(img), scene)
 
     def test_raw2rgb(self, camera):
-        """raw2rgb unpacks RGGB on the sensor side, then runs the ISP."""
+        """raw2rgb unpacks RGGB with the sensor's raw format, then runs the ISP."""
+        from src.isp import rggb2bayer
+
         rggb = torch.rand(2, 4, 8, 8)
         rgb = camera.raw2rgb(rggb)
-        bayer = camera.sensor.rggb2bayer(rggb)
+        fmt = camera.sensor.raw_format
+        bayer = rggb2bayer(rggb, fmt.black_level, fmt.white_level)
         assert torch.equal(rgb, camera.isp(bayer))
         assert torch.equal(camera.raw2rgb(bayer, in_type="bayer"), rgb)
         with pytest.raises(ValueError):

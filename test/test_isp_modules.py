@@ -135,3 +135,29 @@ class TestOpenISPUniformScene:
         bayer = torch.full((1, 1, 32, 32), 0.5 * (1023 - 64) + 64)
         rgb = OpenISP()(bayer)
         assert torch.allclose(rgb, rgb[:, :, 16:17, 16:17].expand_as(rgb), atol=1e-4)
+
+
+class TestRawPacking:
+    """bayer2rggb packs a Bayer mosaic by 2x2 position and normalizes it; rggb2bayer inverts it."""
+
+    def test_positions_and_levels(self):
+        """Channels are the (0,0), (0,1), (1,0), (1,1) pixels; black -> 0, white -> 1."""
+        from src.isp import bayer2rggb
+
+        bayer = torch.tensor([[64.0, 1023.0], [543.5, 64.0]]).repeat(2, 2)
+        rggb = bayer2rggb(bayer[None, None], black_level=64, white_level=1023)
+        assert rggb.shape == (1, 4, 2, 2)
+        assert rggb[0, :, 0, 0].tolist() == pytest.approx([0.0, 1.0, 0.5, 0.0])
+
+    def test_round_trip(self):
+        from src.isp import bayer2rggb, rggb2bayer
+
+        bayer = torch.randint(64, 1024, (2, 1, 8, 6)).float()
+        assert torch.allclose(rggb2bayer(bayer2rggb(bayer, 64, 1023), 64, 1023), bayer)
+
+    def test_single_image(self):
+        """(H, W) Bayer packs to (4, H/2, W/2); (4, h, w) unpacks to (1, 2h, 2w)."""
+        from src.isp import bayer2rggb, rggb2bayer
+
+        assert bayer2rggb(torch.rand(8, 8), 0.0, 1.0).shape == (4, 4, 4)
+        assert rggb2bayer(torch.rand(4, 4, 4), 0.0, 1.0).shape == (1, 8, 8)
