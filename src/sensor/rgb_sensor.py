@@ -1,23 +1,24 @@
-"""RGB sensor with noise model."""
+"""RGB sensor with a Bayer color filter array."""
 
 import json
 
 import torch
 
 from .cfa import check_pattern, mosaic
-from .sensor import RawFormat, Sensor
+from .sensor import Sensor
 
 
 class RGBSensor(Sensor):
-    """RGB Bayer-pattern sensor with physics-based noise model.
+    """RGB Bayer-pattern sensor.
 
-    Simulates image capture from linear camera RGB to n-bit raw data:
+    Simulates image capture from sensor-plane illuminance to n-bit raw data:
 
-    1. **Spectral integration** – optional per-channel spectral response.
-    2. **Bayer mosaic** – pixel-level colour filtering to a single-channel
-       raw image (``src.sensor.cfa``).
-    3. **Noise** – shot noise (signal-dependent Gaussian) + read noise
-       (ISO-independent Gaussian) added to the n-bit raw data.
+    1. **Spectral integration**: optional per-channel spectral response.
+    2. **Bayer mosaic**: pixel-level color filtering to a single-channel raw
+       image (``src.sensor.cfa``).
+    3. **Pixel readout**: photoelectrons with shot noise, read noise, analog
+       gain, ADC, and digital gain, from the base
+       [`Sensor`][src.sensor.sensor.Sensor].
 
     The ISP is separate: ``Camera`` pairs this sensor with an
     [`InvertibleISP`][src.isp.classical.pipeline.InvertibleISP] built from the
@@ -25,14 +26,11 @@ class RGBSensor(Sensor):
     too (``src.isp.bayer2rggb``), read from ``raw_format``.
 
     Attributes:
-        bit (int): ADC bit depth.
-        nbit_max (int): Maximum digital number ``2**bit - 1``.
-        black_level (int): Black level pedestal [DN].
         bayer_pattern (str): Bayer pattern (e.g. ``"rggb"``).
-        iso_base (int): Base ISO (noise-free reference).
-        readnoise_std (float): Read-noise standard deviation [DN].
-        shotnoise_std_alpha (float): Shot-noise scale coefficient.
-        shotnoise_std_beta (float): Shot-noise offset coefficient.
+        wavelengths (list or None): Wavelengths of the spectral responses [nm].
+
+    See [`Sensor`][src.sensor.sensor.Sensor] for the ADC, gain, and noise
+    attributes.
     """
 
     def __init__(
@@ -42,28 +40,39 @@ class RGBSensor(Sensor):
         bit=10,
         black_level=64,
         bayer_pattern="rggb",
-        iso_base=100,
-        read_noise_std=0.5,
-        shot_noise_std_alpha=0.4,
-        shot_noise_std_beta=0.0,
+        iso_base=None,
+        quantum_efficiency=None,
+        full_well=6000.0,
+        read_noise_pre_gain=3.0,
+        read_noise_post_gain=0.0,
+        analog_gain_max=None,
         wavelengths=None,
         red_response=None,
         green_response=None,
         blue_response=None,
         exposure_calib=1.0,
     ):
-        """Initialize an RGB sensor with a physics-based noise model.
+        """Initialize an RGB sensor.
+
+        The default noise (6000 e- full well, 3 e- read noise, 10 bits) is
+        about that of a small-pixel sensor.
 
         Args:
             size (tuple): Sensor physical size in mm (W, H). Default (36.0, 24.0).
             res (tuple): Sensor resolution in pixels (W, H). Default (5472, 3648).
-            bit (int): Bit depth. Default 10.
-            black_level (int): Black level. Default 64.
+            bit (int): ADC bit depth. Default 10.
+            black_level (int): Black level [DN]. Default 64.
             bayer_pattern (str): Bayer pattern e.g. "rggb". Default "rggb".
-            iso_base (int): Base ISO. Default 100.
-            read_noise_std (float): Read noise std. Default 0.5.
-            shot_noise_std_alpha (float): Shot noise alpha. Default 0.4.
-            shot_noise_std_beta (float): Shot noise beta. Default 0.0.
+            iso_base (float): ISO at unity gain. Default 100, or derived from
+                ``quantum_efficiency``.
+            quantum_efficiency (float): Effective quantum efficiency, see
+                [`Sensor`][src.sensor.sensor.Sensor]. Default None.
+            full_well (float): Full well capacity [e-]. Default 6000.
+            read_noise_pre_gain (float): Read noise before the analog gain
+                [e- rms]. Default 3.0.
+            read_noise_post_gain (float): Read noise after the analog gain
+                [DN rms]. Default 0.0.
+            analog_gain_max (float): Maximum analog gain. Default None (unlimited).
             wavelengths (list): Wavelengths.
             red_response (list): Red channel spectral response.
             green_response (list): Green channel spectral response.
@@ -71,20 +80,23 @@ class RGBSensor(Sensor):
             exposure_calib (float): Exposure calibration multiplier. Default 1.0.
 
         Raises:
-            ValueError: If ``bayer_pattern`` is not one of the supported patterns.
+            ValueError: If ``bayer_pattern`` is not one of the supported
+                patterns, or the gain and noise parameters are inconsistent.
         """
-        super().__init__(size=size, res=res, exposure_calib=exposure_calib)
-
-        self.bit = bit
-        self.nbit_max = 2**bit - 1
-        self.black_level = black_level
+        super().__init__(
+            size=size,
+            res=res,
+            exposure_calib=exposure_calib,
+            bit=bit,
+            black_level=black_level,
+            iso_base=iso_base,
+            quantum_efficiency=quantum_efficiency,
+            full_well=full_well,
+            read_noise_pre_gain=read_noise_pre_gain,
+            read_noise_post_gain=read_noise_post_gain,
+            analog_gain_max=analog_gain_max,
+        )
         self.bayer_pattern = check_pattern(bayer_pattern)
-
-        # Noise parameters
-        self.iso_base = iso_base
-        self.readnoise_std = read_noise_std
-        self.shotnoise_std_alpha = shot_noise_std_alpha
-        self.shotnoise_std_beta = shot_noise_std_beta
 
         # Spectral response curves
         self.wavelengths = wavelengths
@@ -107,21 +119,19 @@ class RGBSensor(Sensor):
         with open(sensor_file, "r") as f:
             config = json.load(f)
 
+        bit, black_level = config["bit"], config["black_level"]
         return cls(
             size=config["sensor_size"],
             res=config["sensor_res"],
-            bit=config["bit"],
-            black_level=config["black_level"],
+            bit=bit,
+            black_level=black_level,
             bayer_pattern=config.get("bayer_pattern", "rggb"),
-            iso_base=config.get("iso_base", 100),
-            read_noise_std=config.get("read_noise_std", 0.5),
-            shot_noise_std_alpha=config.get("shot_noise_std_alpha", 0.4),
-            shot_noise_std_beta=config.get("shot_noise_std_beta", 0.0),
             wavelengths=config.get("wavelengths", None),
             red_response=config.get("red_spectral_response", None),
             green_response=config.get("green_spectral_response", None),
             blue_response=config.get("blue_spectral_response", None),
             exposure_calib=config.get("exposure_calib", 1.0),
+            **cls.noise_config(config, full_scale=2**bit - 1 - black_level),
         )
 
     def to(self, device):
@@ -140,21 +150,8 @@ class RGBSensor(Sensor):
             self.blue_response = self.blue_response.to(device)
         return self
 
-    @property
-    def raw_format(self):
-        """Format of the captured raw data: n-bit Bayer mosaic.
-
-        Returns:
-            RawFormat: Black level, ``white_level = 2**bit - 1``, and Bayer pattern.
-        """
-        return RawFormat(
-            black_level=self.black_level,
-            white_level=self.nbit_max,
-            bayer_pattern=self.bayer_pattern,
-        )
-
     def response_curve(self, img_spectral):
-        """Apply response curve to the spectral image to get the raw image.
+        """Apply the R, G, B spectral responses.
 
         A spectral image (one channel per sample of ``wavelengths``) is projected
         onto the R, G, B responses. Linear camera RGB, which ``Camera`` provides,
@@ -162,10 +159,10 @@ class RGBSensor(Sensor):
 
         Args:
             img_spectral: Spectral image (B, N_wavelengths, H, W) or linear camera
-                RGB (B, 3, H, W), range [0, 1]
+                RGB (B, 3, H, W).
 
         Returns:
-            img_raw: Raw image, shape (B, 3, H, W), range [0, 1]
+            img_rgb: Camera RGB, shape (B, 3, H, W).
 
         Reference:
             [1] Spectral Sensitivity Estimation Without a Camera. ICCP 2023.
@@ -198,68 +195,14 @@ class RGBSensor(Sensor):
 
         return img_raw
 
-    def linrgb2raw(self, img_linrgb, quantize=True):
-        """Convert linear RGB image to raw Bayer space.
+    def color_filter(self, img):
+        """Spectral response, then Bayer mosaic sampling.
 
         Args:
-            img_linrgb: Linear camera RGB (B, 3, H, W), or a spectral image with
-                one channel per sample of ``wavelengths``, range [0, 1]
-            quantize: Round to integer DN. Defaults to True.
+            img: Linear camera RGB (B, 3, H, W), or a spectral image with one
+                channel per sample of ``wavelengths``.
 
         Returns:
-            bayer_nbit: Tensor of shape (B, 1, H, W), range [~black_level, 2**bit - 1]
+            Tensor: Bayer mosaic, shape (B, 1, H, W).
         """
-        black_level = self.black_level
-        bit = self.bit
-
-        bayer_float = mosaic(self.response_curve(img_linrgb), self.bayer_pattern)
-        bayer_nbit = bayer_float * (2**bit - 1 - black_level) + black_level
-        if quantize:
-            bayer_nbit = torch.round(bayer_nbit)
-        return bayer_nbit
-
-    def simu_noise(self, img_raw, iso):
-        """Simulate sensor noise considering sensor quantization and noise model.
-
-        Args:
-            img_raw: N-bit clean image, (B, C, H, W), range [0, 2**bit - 1]
-            iso: (B,)
-
-        Returns:
-            img_raw_noise: N-bit noisy image, (B, C, H, W), range [0, 2**bit - 1]
-
-        Reference:
-            [1] "Unprocessing Images for Learned Raw Denoising."
-            [2] https://www.photonstophotos.net/Charts/RN_ADU.htm
-            [3] https://www.photonstophotos.net/Investigations/Measurement_and_Sample_Variation.htm
-            [4] https://www.dpreview.com/forums/thread/4669806
-        """
-        nbit_max = self.nbit_max
-        black_level = self.black_level
-        device = img_raw.device
-
-        # Calculate noise standard deviation
-        shotnoise_std = torch.clamp(
-            self.shotnoise_std_alpha * torch.sqrt(torch.clamp(img_raw - black_level, min=0.0))
-            + self.shotnoise_std_beta,
-            0.0,
-        )
-        # Noise was measured at analog gain 1.0; high ISO extrapolates as digital gain.
-        gain_analog = 1.0
-        gain_digit = (iso / self.iso_base).view(-1, 1, 1, 1)
-        noise_std = torch.sqrt(
-            shotnoise_std**2 * gain_digit * gain_analog
-            + self.readnoise_std**2 * gain_digit**2
-        )
-
-        # Sample random noise
-        noise_sample = (
-            torch.normal(mean=0.0, std=1.0, size=img_raw.size(), device=device)
-            * noise_std
-        )
-        img_raw_noisy = img_raw + noise_sample
-
-        # Clip and quantize
-        img_raw_noisy = torch.clip(img_raw_noisy, 0.0, nbit_max)
-        img_raw_noisy = torch.round(img_raw_noisy)
-        return img_raw_noisy
+        return mosaic(self.response_curve(img), self.bayer_pattern)

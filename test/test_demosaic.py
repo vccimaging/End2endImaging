@@ -161,7 +161,7 @@ class TestRGBSensorPatternPropagation:
         torch.manual_seed(0)
         demosaic = Demosaic(bayer_pattern=pattern).to(device_auto)
         rgb = torch.rand(1, 3, 8, 8, device=device_auto)
-        bayer = sensor.linrgb2raw(rgb, quantize=False) / sensor.nbit_max
+        bayer = sensor.color_filter(rgb)
         assert torch.allclose(bayer, demosaic.reverse(rgb), atol=1e-6)
 
         bayer = torch.rand(1, 1, 8, 8, device=device_auto)

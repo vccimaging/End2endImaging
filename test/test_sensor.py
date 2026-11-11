@@ -9,7 +9,7 @@ import os
 import pytest
 import torch
 
-from src.sensor.sensor import RawFormat, Sensor
+from src.sensor.sensor import PHOTONS_PER_LUX_S_UM2, RawFormat, Sensor
 from src.sensor.mono_sensor import MonoSensor
 from src.sensor.rgb_sensor import RGBSensor
 from src.camera import AutoExposure, AutoWhiteBalance
@@ -57,16 +57,16 @@ class TestSensorResponseCurve:
         assert torch.allclose(img_irr, img_raw)
 
 
-class TestSensorSimuNoise:
-    """Test base sensor noise simulation (identity)."""
+class TestSensorIdeal:
+    """The base Sensor's defaults are ideal: no noise, no ADC, raw in [0, 1]."""
 
-    def test_simu_noise_identity(self, device_auto):
-        """Default simu_noise should return input unchanged."""
+    def test_ideal_capture(self, device_auto):
+        """Raw is the normalized signal clipped to [0, 1], the same every time."""
         sensor = Sensor()
-
-        img = torch.rand(1, 3, 64, 64, device=device_auto)
-        img_out = sensor.simu_noise(img)
-        assert torch.allclose(img, img_out)
+        signal = torch.rand(1, 3, 16, 16, device=device_auto) * 1.5 - 0.25
+        raw = sensor.capture_normalized(signal, 100)
+        assert torch.equal(raw, signal.clamp(0, 1))
+        assert torch.equal(sensor.capture_normalized(signal, 100), raw)
 
 
 # ===========================
@@ -90,104 +90,43 @@ class TestMonoSensorInit:
             black_level=256,
             size=(8.0, 6.0),
             res=(4000, 3000),
-            read_noise_std=1.0,
-            shot_noise_std_alpha=0.5,
+            full_well=20000,
+            read_noise_pre_gain=2.0,
         )
         assert sensor.bit == 12
         assert sensor.black_level == 256
         assert sensor.nbit_max == 2**12 - 1
+        assert (sensor.full_well, sensor.read_noise_pre_gain) == (20000, 2.0)
 
 
 class TestMonoSensorNoise:
-    """Test MonoSensor noise simulation."""
+    """MonoSensor capture: one channel, whole DN in range, noisier at high ISO."""
 
-    def test_simu_noise_shape(self, device_auto):
-        """Noise simulation should preserve shape."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
+    def test_shape_and_device(self, device_auto):
+        """RGB input gives one channel; each sample can have its own ISO."""
+        sensor = MonoSensor().to(device_auto)
+        signal = torch.rand(4, 3, 64, 64, device=device_auto) * 0.5
+        iso = torch.tensor([100.0, 200.0, 400.0, 800.0], device=device_auto)
+        raw = sensor.capture_normalized(signal, iso)
+        assert raw.shape == (4, 1, 64, 64)
+        assert raw.device.type == device_auto.type
 
-        img = torch.rand(1, 3, 64, 64, device=device_auto) * 500 + 64
-        iso = torch.tensor([100], device=device_auto)
-        img_noisy = sensor.simu_noise(img, iso)
-        assert img_noisy.shape == img.shape
+    def test_quantized_and_clipped(self, device_auto):
+        """Output is whole DN within [0, 2**bit - 1], also when overexposed."""
+        sensor = MonoSensor(bit=10).to(device_auto)
+        signal = torch.rand(1, 3, 64, 64, device=device_auto) * 1.5
+        raw = sensor.capture_normalized(signal, 800)
+        assert torch.equal(raw, raw.round())
+        assert raw.min() >= 0 and raw.max() <= sensor.nbit_max
 
-    def test_simu_noise_adds_variance(self, device_auto):
-        """Noise should add variance to image."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
-
-        img = torch.ones(1, 3, 64, 64, device=device_auto) * 512
-        iso = torch.tensor([400], device=device_auto)
-        img_noisy = sensor.simu_noise(img, iso)
-        assert img_noisy.std() > 0
-
-    def test_simu_noise_clipped(self, device_auto):
-        """Output should be clipped to valid range."""
-        sensor = MonoSensor(bit=10)
-        sensor.to(device_auto)
-
-        img = torch.rand(1, 3, 64, 64, device=device_auto) * sensor.nbit_max
-        iso = torch.tensor([800], device=device_auto)
-        img_noisy = sensor.simu_noise(img, iso)
-        assert img_noisy.min() >= 0
-        assert img_noisy.max() <= sensor.nbit_max
-
-    def test_simu_noise_quantized(self, device_auto):
-        """Output should be quantized (integer values)."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
-
-        img = torch.rand(1, 3, 64, 64, device=device_auto) * 500 + 64
-        iso = torch.tensor([100], device=device_auto)
-        img_noisy = sensor.simu_noise(img, iso)
-        assert torch.allclose(img_noisy, img_noisy.round())
-
-    def test_simu_noise_iso_effect(self, device_auto):
-        """Higher ISO should mean more noise."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
-
-        img = torch.ones(1, 3, 64, 64, device=device_auto) * 512
-
-        iso_low = torch.tensor([100], device=device_auto)
-        iso_high = torch.tensor([800], device=device_auto)
-
-        noises_low = []
-        noises_high = []
-        for _ in range(10):
-            img_low = sensor.simu_noise(img.clone(), iso_low)
-            img_high = sensor.simu_noise(img.clone(), iso_high)
-            noises_low.append((img_low - img).std().item())
-            noises_high.append((img_high - img).std().item())
-
-        avg_noise_low = sum(noises_low) / len(noises_low)
-        avg_noise_high = sum(noises_high) / len(noises_high)
-        assert avg_noise_high > avg_noise_low
-
-
-class TestMonoSensorBatch:
-    """Test MonoSensor with batched input."""
-
-    def test_batch_noise(self, device_auto):
-        """Should handle batched images."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
-
-        batch_size = 4
-        img = torch.rand(batch_size, 3, 64, 64, device=device_auto) * 500 + 64
-        iso = torch.tensor([100] * batch_size, device=device_auto)
-        img_noisy = sensor.simu_noise(img, iso)
-        assert img_noisy.shape == img.shape
-
-    def test_batch_different_iso(self, device_auto):
-        """Should handle different ISO per batch."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
-
-        img = torch.ones(2, 3, 64, 64, device=device_auto) * 512
-        iso = torch.tensor([100, 400], device=device_auto)
-        img_noisy = sensor.simu_noise(img, iso)
-        assert img_noisy.shape == img.shape
+    def test_noise_grows_with_iso(self, device_auto):
+        """At the same output level, higher ISO means fewer electrons and more noise."""
+        sensor = MonoSensor().to(device_auto)
+        signal = torch.full((2, 1, 128, 128), 0.3, device=device_auto)
+        torch.manual_seed(0)
+        raw = sensor.capture_normalized(signal, torch.tensor([100.0, 800.0], device=device_auto))
+        std = raw.std(dim=(1, 2, 3))
+        assert std[1] > 2 * std[0] > 0
 
 
 class TestMonoSensorResponseCurve:
@@ -253,30 +192,6 @@ class TestMonoSensorResponseCurve:
         assert torch.allclose(img_raw, torch.full_like(img_raw, 0.5), atol=1e-5)
 
 
-class TestMonoSensorGPU:
-    """Test MonoSensor operations on GPU."""
-
-    def test_noise_gpu(self, device_auto):
-        """Noise simulation should work on GPU."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
-
-        img = torch.rand(1, 3, 128, 128, device=device_auto) * 500 + 64
-        iso = torch.tensor([200], device=device_auto)
-        img_noisy = sensor.simu_noise(img, iso)
-        assert img_noisy.device.type == device_auto.type
-
-    def test_simu_noise_gpu(self, device_auto):
-        """Noise simulation should produce correct device output on GPU."""
-        sensor = MonoSensor()
-        sensor.to(device_auto)
-
-        img = torch.rand(1, 3, 128, 128, device=device_auto) * 500 + 64
-        iso = torch.tensor([200], device=device_auto)
-        output = sensor.simu_noise(img, iso)
-        assert output.device.type == device_auto.type
-
-
 # ===========================
 # Physical capture and auto exposure
 # ===========================
@@ -304,11 +219,11 @@ class TestExposure:
         assert sensor.capture(img, 1 / 60, 100).max().item() == sensor.nbit_max
 
     def test_high_iso_allowed(self, device_auto):
-        """Noise model accepts ISO above 800."""
-        sensor = RGBSensor()
-        img = torch.rand(1, 1, 16, 16, device=device_auto) * 500 + 64
-        img_noisy = sensor.simu_noise(img, torch.tensor([6400.0], device=device_auto))
-        assert img_noisy.shape == img.shape
+        """Capture accepts ISO above 800."""
+        sensor = RGBSensor().to(device_auto)
+        signal = torch.rand(1, 3, 16, 16, device=device_auto) * 0.1
+        raw = sensor.capture_normalized(signal, torch.tensor([6400.0], device=device_auto))
+        assert raw.shape == (1, 1, 16, 16)
 
 
 class TestSensorInterface:
@@ -340,8 +255,8 @@ class TestSensorInterface:
 
     def test_capture_normalized_noise(self, device_auto):
         """Noise is added to the clean raw image in whole DN, and grows with ISO."""
-        # canon_r6.json has no measured noise profile, so set one here
-        sensor = RGBSensor(bit=14, black_level=2048, read_noise_std=2.0, shot_noise_std_alpha=0.5)
+        # Explicit noise, so the test does not depend on the values in canon_r6.json
+        sensor = RGBSensor(bit=14, black_level=2048, full_well=50000.0, read_noise_pre_gain=2.0)
         sensor.to(device_auto)
         signal = torch.full((1, 3, 32, 32), 0.2, device=device_auto)
         clean = sensor.capture_normalized(signal, 100, noise=False)
@@ -351,6 +266,219 @@ class TestSensorInterface:
         high = sensor.capture_normalized(signal, 3200)
         assert torch.equal(low, torch.round(low))
         assert (high - clean).std() > (low - clean).std() > 0
+
+
+class TestGainChain:
+    """Photon transfer checks of the pixel model: shot noise, read noise, analog and digital gain."""
+
+    BL, FULL_WELL, PRE, POST = 2048, 50000.0, 2.0, 4.0  # analog gain up to 16, ISO 1600
+
+    @pytest.fixture
+    def sensor(self, device_auto):
+        return RGBSensor(
+            bit=14,
+            black_level=self.BL,
+            full_well=self.FULL_WELL,
+            read_noise_pre_gain=self.PRE,
+            read_noise_post_gain=self.POST,
+            analog_gain_max=16,
+        ).to(device_auto)
+
+    @staticmethod
+    def flat(sensor, level, iso, n=256, noise=True):
+        """Raw above the black level [DN] for a flat field at ``level`` of full scale."""
+        signal = torch.full((1, 3, n, n), float(level), device=sensor.device)
+        return sensor.capture_normalized(signal, iso, noise=noise) - sensor.black_level
+
+    def system_gain(self, sensor):
+        """K [DN/e-] at unity gain: the full well fills the ADC."""
+        return (sensor.nbit_max - self.BL) / self.FULL_WELL
+
+    @pytest.mark.parametrize("iso", [100, 800, 6400])
+    def test_shot_noise_slope(self, sensor, iso):
+        """Variance grows with the mean at K * total gain, whether the gain is analog or digital."""
+        torch.manual_seed(0)
+        low, high = self.flat(sensor, 0.05, iso), self.flat(sensor, 0.5, iso)
+        slope = ((high.var() - low.var()) / (high.mean() - low.mean())).item()
+        assert slope == pytest.approx(self.system_gain(sensor) * iso / 100, rel=0.05)
+
+    @pytest.mark.parametrize("iso", [100, 1600, 6400])
+    def test_read_noise(self, sensor, iso):
+        """Dark variance is (K g_a g_d pre)^2 + g_d^2 (post^2 + 1/12): analog gain does not amplify post."""
+        torch.manual_seed(0)
+        g_a = min(iso / 100, 16)
+        g_d = iso / 100 / g_a
+        expected = (self.system_gain(sensor) * g_a * g_d * self.PRE) ** 2 + g_d**2 * (self.POST**2 + 1 / 12)
+        assert self.flat(sensor, 0.0, iso).var().item() == pytest.approx(expected, rel=0.03)
+
+    def test_digital_gain_levels(self, sensor):
+        """Above the analog maximum, output levels are g_d DN apart; below it, 1 DN."""
+        torch.manual_seed(0)
+        assert torch.all(self.flat(sensor, 0.2, 6400) % 4 == 0)  # g_d = 4
+        assert torch.any(self.flat(sensor, 0.2, 1600) % 4 != 0)  # g_d = 1
+
+    def test_electrons_do_not_depend_on_iso(self, sensor):
+        """At a fixed exposure, the electron count is the same at every ISO, also below base."""
+        H = 0.5 * 78 / 6400  # about half scale at ISO 6400 [lux*s]
+        torch.manual_seed(0)
+        irradiance = (H * (0.5 + torch.rand(1, 1, 64, 64, device=sensor.device))).repeat(1, 3, 1, 1)
+        expected = irradiance.mean().item() * sensor.electrons_per_lux_s
+        for iso in [50, 100, 400, 1600, 6400]:
+            raw = sensor.capture(irradiance, 1.0, iso, noise=False) - self.BL
+            electrons = raw.mean().item() / (self.system_gain(sensor) * iso / 100)
+            assert electrons == pytest.approx(expected, rel=0.01)
+
+    def test_saturation_is_flat_above_base(self, sensor):
+        """From twice base ISO, the ADC clips first: saturated pixels read exactly the white level."""
+        torch.manual_seed(0)
+        raw = self.flat(sensor, 8.0, 400) + self.BL
+        assert torch.all(raw == sensor.nbit_max)
+
+    def test_iso_below_base(self, sensor):
+        """Below base ISO, digital gain under 1 lowers the raw white point."""
+        raw = self.flat(sensor, 8.0, 50, noise=False) + self.BL
+        expected = torch.round(torch.tensor(self.BL + 0.5 * (sensor.nbit_max - self.BL)))
+        assert torch.all(raw == expected.item())
+
+    def test_gradient(self, sensor):
+        """Quantization and shot noise pass gradients straight through, with and without noise."""
+        iso = 400
+        for noise in (True, False):
+            irradiance = torch.full((1, 3, 16, 16), 0.2 * 78 / iso, device=sensor.device, requires_grad=True)
+            sensor.capture(irradiance, 1.0, iso, noise=noise).sum().backward()
+            # One color per pixel; d raw / d illuminance = exposure gain * full scale
+            expected = 16 * 16 * iso / 78 * (sensor.nbit_max - self.BL)
+            assert irradiance.grad.sum().item() == pytest.approx(expected, rel=1e-4)
+
+    def test_no_full_well_is_noise_free(self, device_auto):
+        """Without a full well there is no shot noise, so capture is deterministic."""
+        sensor = RGBSensor(bit=14, black_level=2048, full_well=None, read_noise_pre_gain=0.0).to(device_auto)
+        signal = torch.rand(1, 3, 32, 32, device=device_auto)
+        noisy = sensor.capture_normalized(signal, 800)
+        assert torch.equal(noisy, sensor.capture_normalized(signal, 800, noise=False))
+
+    def test_pre_gain_read_noise_needs_full_well(self, sensor):
+        """Read noise in electrons needs a full well, at construction and at capture."""
+        with pytest.raises(ValueError, match="full_well"):
+            RGBSensor(full_well=None, read_noise_pre_gain=1.0)
+        sensor.full_well = None
+        with pytest.raises(ValueError, match="full_well"):
+            self.flat(sensor, 0.1, 100)
+
+
+class TestQuantumEfficiency:
+    """Electrons from quantum efficiency and pixel area; the base ISO is derived from them."""
+
+    @staticmethod
+    def make(res=(5472, 3648), **kwargs):
+        return RGBSensor(
+            size=(36.0, 24.0),
+            res=res,
+            bit=14,
+            black_level=2048,
+            quantum_efficiency=0.4,
+            full_well=50000.0,
+            read_noise_pre_gain=0.0,
+            **kwargs,
+        )
+
+    def test_photons_per_lux(self):
+        """1 lux of 555 nm light is about 4090 photons per s per um^2."""
+        assert PHOTONS_PER_LUX_S_UM2 == pytest.approx(4090, rel=1e-3)
+
+    def test_electrons_from_qe(self):
+        sensor = self.make(exposure_calib=0.8)
+        pixel_area = (36.0 / 5472 * 1e3) ** 2  # um^2
+        assert sensor.electrons_per_lux_s == pytest.approx(0.4 * pixel_area * PHOTONS_PER_LUX_S_UM2)
+
+    def test_auto_exposure_and_electrons_agree(self):
+        """AE hits its target, and the raw holds QE * area * photons electrons, with exposure_calib != 1."""
+        sensor = self.make(exposure_calib=0.8)
+        irradiance = torch.full((1, 3, 32, 32), 0.5)  # lux, dim: AE raises ISO above base
+        ae = AutoExposure()
+        t, iso = ae(irradiance, sensor.exposure_gain(1.0, 1.0))
+        assert iso.item() > sensor.iso_base
+        raw = sensor.capture(irradiance, t, iso, noise=False) - 2048
+        full_scale = sensor.nbit_max - 2048
+        assert (raw.mean() / full_scale).item() == pytest.approx(ae.target, rel=1e-3)
+        electrons = raw.mean() / (full_scale / 50000.0 * iso / sensor.iso_base)
+        assert electrons.item() == pytest.approx(0.5 * t.item() * sensor.electrons_per_lux_s, rel=1e-3)
+
+    def test_pixel_pitch(self):
+        """Halving the pixel pitch quarters the electrons at the same exposure."""
+        big, small = self.make(), self.make(res=(10944, 7296))
+        assert big.electrons_per_lux_s / small.electrons_per_lux_s == pytest.approx(4.0)
+
+    def test_inconsistent_parameters(self):
+        with pytest.raises(ValueError, match="not both"):
+            self.make(iso_base=100)
+        with pytest.raises(ValueError, match="full_well"):
+            RGBSensor(quantum_efficiency=0.4, full_well=None, read_noise_pre_gain=0.0)
+
+
+class TestNoiseConfig:
+    """Gain and noise keys in sensor JSON files, including the older DN-domain keys."""
+
+    @staticmethod
+    def write(tmp_path, **keys):
+        config = {"sensor_size": [36, 24], "sensor_res": [5472, 3648], "bit": 14, "black_level": 2048, **keys}
+        path = tmp_path / "sensor.json"
+        path.write_text(json.dumps(config))
+        return path
+
+    def test_keys(self, tmp_path):
+        path = self.write(
+            tmp_path,
+            iso_base=200,
+            full_well=40000,
+            read_noise_pre_gain=1.5,
+            read_noise_post_gain=2.0,
+            analog_gain_max=32,
+        )
+        s = RGBSensor.from_config(path)
+        params = (s.iso_base, s.full_well, s.read_noise_pre_gain, s.read_noise_post_gain, s.analog_gain_max)
+        assert params == (200, 40000, 1.5, 2.0, 32)
+
+    def test_missing_keys_are_off(self, tmp_path):
+        """A config only gets the noise it states: missing read noise is zero, no full well means no shot noise."""
+        s = RGBSensor.from_config(self.write(tmp_path, full_well=40000))
+        assert (s.full_well, s.read_noise_pre_gain, s.read_noise_post_gain) == (40000, 0.0, 0.0)
+        s = RGBSensor.from_config(self.write(tmp_path))
+        assert s.full_well is None and s.read_noise_pre_gain == 0.0
+
+    def test_legacy_keys(self, tmp_path):
+        """alpha^2 is the system gain [DN/e-]; the old model's read noise was read_noise_std * ISO / iso_base."""
+        path = self.write(tmp_path, read_noise_std=2.0, shot_noise_std_alpha=0.5, shot_noise_std_beta=0.0)
+        s = RGBSensor.from_config(path)
+        assert s.full_well == pytest.approx(14335 / 0.25)
+        assert s.read_noise_pre_gain == pytest.approx(8.0)
+        assert s.read_noise_post_gain == 0.0
+        torch.manual_seed(0)
+        dark = s.capture_normalized(torch.zeros(1, 3, 256, 256), 400) - 2048
+        assert dark.std().item() == pytest.approx(2.0 * 4, rel=0.03)
+
+    def test_legacy_noise_free(self, tmp_path):
+        s = RGBSensor.from_config(self.write(tmp_path, read_noise_std=0.0, shot_noise_std_alpha=0.0))
+        assert s.full_well is None and s.read_noise_pre_gain == 0.0
+
+    def test_legacy_beta_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="beta"):
+            RGBSensor.from_config(self.write(tmp_path, shot_noise_std_alpha=0.5, shot_noise_std_beta=0.1))
+
+    def test_canon_r6_noise(self):
+        """canon_r6.json has assumed typical full-frame noise values, labelled as such."""
+        with open(CANON_R6) as f:
+            config = json.load(f)
+        assert "assumed" in config["noise_link"]
+        sensor = RGBSensor.from_config(CANON_R6)
+        assert (sensor.full_well, sensor.read_noise_pre_gain) == (50000, 1.5)
+        assert (sensor.read_noise_post_gain, sensor.analog_gain_max) == (3.0, 64)
+        k = (sensor.white_level - sensor.black_level) / sensor.full_well
+        assert k == pytest.approx(0.2867, abs=1e-4)
+        signal = torch.rand(1, 3, 16, 16)
+        torch.manual_seed(0)
+        noisy = sensor.capture_normalized(signal, 3200)
+        assert not torch.equal(noisy, sensor.capture_normalized(signal, 3200, noise=False))
 
 
 class TestAutoExposure:
@@ -546,14 +674,19 @@ class TestRelativeIllumination:
             "iso": torch.tensor([100.0]),
             "field_center": torch.tensor([[0.3, -0.2]]),
         }
-        torch.manual_seed(0)  # PSF rays are randomly sampled
-        lq0, gt0 = camera.render(dict(data), render_mode="psf_patch", output_type="rggbif")
+        # Noise off, so the degraded image scales exactly with RI
+        sensor = camera.sensor
+        noise = (sensor.full_well, sensor.read_noise_pre_gain, sensor.read_noise_post_gain)
         try:
+            sensor.full_well, sensor.read_noise_pre_gain, sensor.read_noise_post_gain = None, 0.0, 0.0
+            torch.manual_seed(0)  # PSF rays are randomly sampled
+            lq0, gt0 = camera.render(dict(data), render_mode="psf_patch", output_type="rggbif")
             camera.ri_map = torch.full((8, 8), 0.5)
             torch.manual_seed(0)
             lq1, gt1 = camera.render(dict(data), render_mode="psf_patch", output_type="rggbif")
         finally:
             camera.ri_map = None
+            sensor.full_well, sensor.read_noise_pre_gain, sensor.read_noise_post_gain = noise
         assert torch.equal(gt0, gt1)
         assert torch.allclose(lq1[:, :4], 0.5 * lq0[:, :4], atol=1.0 / 14335)
 
@@ -767,8 +900,8 @@ class TestSpectralResponse:
         rgb = torch.rand(1, 3, 8, 8, device=device_auto)
         no_spectral = RGBSensor.from_config(CANON_R6).to(device_auto)
         no_spectral.wavelengths = None
-        assert torch.equal(sensor.linrgb2raw(rgb), no_spectral.linrgb2raw(rgb))
+        assert torch.equal(sensor.color_filter(rgb), no_spectral.color_filter(rgb))
         spectral = torch.rand(1, len(sensor.wavelengths), 8, 8, device=device_auto)
         projected = sensor.response_curve(spectral)
         assert projected.shape == (1, 3, 8, 8)
-        assert torch.equal(sensor.linrgb2raw(spectral), no_spectral.linrgb2raw(projected))
+        assert torch.equal(sensor.color_filter(spectral), no_spectral.color_filter(projected))

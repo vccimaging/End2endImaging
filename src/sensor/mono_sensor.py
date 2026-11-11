@@ -1,4 +1,4 @@
-"""Monochrome sensor with noise model.
+"""Monochrome sensor.
 
 Example: infrared sensor
 """
@@ -7,13 +7,15 @@ import json
 
 import torch
 
-from .sensor import RawFormat, Sensor
+from .sensor import Sensor
 
 
 class MonoSensor(Sensor):
-    """Monochrome sensor with noise simulation.
+    """Monochrome sensor: one spectral response, no color filter array.
 
-    ``Camera`` pairs it with ``MonoISP`` (black level compensation and gamma).
+    The pixel readout (photoelectrons, read noise, analog and digital gain,
+    ADC) is the base [`Sensor`][src.sensor.sensor.Sensor]'s. ``Camera`` pairs
+    it with ``MonoISP`` (black level compensation and gamma).
     """
 
     def __init__(
@@ -22,10 +24,12 @@ class MonoSensor(Sensor):
         black_level=64,
         size=(8.0, 6.0),
         res=(4000, 3000),
-        read_noise_std=0.5,
-        shot_noise_std_alpha=0.4,
-        shot_noise_std_beta=0.0,
-        iso_base=100,
+        iso_base=None,
+        quantum_efficiency=None,
+        full_well=6000.0,
+        read_noise_pre_gain=3.0,
+        read_noise_post_gain=0.0,
+        analog_gain_max=None,
         wavelengths=None,
         spectral_response=None,
         exposure_calib=1.0,
@@ -33,29 +37,40 @@ class MonoSensor(Sensor):
         """Initialize a monochrome sensor.
 
         Args:
-            bit (int): Bit depth of the sensor. Default 10.
-            black_level (float): Black level value. Default 64.
+            bit (int): ADC bit depth. Default 10.
+            black_level (float): Black level [DN]. Default 64.
             size (tuple): Sensor physical size in mm (W, H). Default (8.0, 6.0).
             res (tuple): Sensor resolution in pixels (W, H). Default (4000, 3000).
-            read_noise_std (float): Read noise standard deviation. Default 0.5.
-            shot_noise_std_alpha (float): Shot noise alpha parameter. Default 0.4.
-            shot_noise_std_beta (float): Shot noise beta parameter. Default 0.0.
-            iso_base (int): Base ISO value. Default 100.
+            iso_base (float): ISO at unity gain. Default 100, or derived from
+                ``quantum_efficiency``.
+            quantum_efficiency (float): Effective quantum efficiency, see
+                [`Sensor`][src.sensor.sensor.Sensor]. Default None.
+            full_well (float): Full well capacity [e-]. Default 6000.
+            read_noise_pre_gain (float): Read noise before the analog gain
+                [e- rms]. Default 3.0.
+            read_noise_post_gain (float): Read noise after the analog gain
+                [DN rms]. Default 0.0.
+            analog_gain_max (float): Maximum analog gain. Default None (unlimited).
             wavelengths (list, optional): Wavelengths for spectral response.
             spectral_response (list, optional): Spectral response values.
             exposure_calib (float): Exposure calibration multiplier. Default 1.0.
+
+        Raises:
+            ValueError: If the gain and noise parameters are inconsistent.
         """
-        super().__init__(size=size, res=res, exposure_calib=exposure_calib)
-
-        self.bit = bit
-        self.nbit_max = 2**bit - 1
-        self.black_level = black_level
-
-        # Sensor noise statistics (measured in n-bit digital value space)
-        self.iso_base = iso_base
-        self.readnoise_std = read_noise_std
-        self.shotnoise_std_alpha = shot_noise_std_alpha
-        self.shotnoise_std_beta = shot_noise_std_beta
+        super().__init__(
+            size=size,
+            res=res,
+            exposure_calib=exposure_calib,
+            bit=bit,
+            black_level=black_level,
+            iso_base=iso_base,
+            quantum_efficiency=quantum_efficiency,
+            full_well=full_well,
+            read_noise_pre_gain=read_noise_pre_gain,
+            read_noise_post_gain=read_noise_post_gain,
+            analog_gain_max=analog_gain_max,
+        )
 
         # Spectral response curve
         self.wavelengths = wavelengths
@@ -78,19 +93,17 @@ class MonoSensor(Sensor):
 
         spectral_response = config.get("spectral_response", None)
         wavelengths = config.get("wavelengths", None) if spectral_response is not None else None
+        bit, black_level = config.get("bit", 10), config.get("black_level", 64)
 
         return cls(
             size=config.get("sensor_size", (8.0, 6.0)),
             res=config.get("sensor_res", (4000, 3000)),
-            bit=config.get("bit", 10),
-            black_level=config.get("black_level", 64),
-            iso_base=config.get("iso_base", 100),
-            read_noise_std=config.get("read_noise_std", 0.5),
-            shot_noise_std_alpha=config.get("shot_noise_std_alpha", 0.4),
-            shot_noise_std_beta=config.get("shot_noise_std_beta", 0.0),
+            bit=bit,
+            black_level=black_level,
             wavelengths=wavelengths,
             spectral_response=spectral_response,
             exposure_calib=config.get("exposure_calib", 1.0),
+            **cls.noise_config(config, full_scale=2**bit - 1 - black_level),
         )
 
     def to(self, device):
@@ -107,17 +120,8 @@ class MonoSensor(Sensor):
             self.spectral_response = self.spectral_response.to(device)
         return self
 
-    @property
-    def raw_format(self):
-        """Format of the captured raw data: n-bit monochrome, no color filter array.
-
-        Returns:
-            RawFormat: Black level and ``white_level = 2**bit - 1``.
-        """
-        return RawFormat(black_level=self.black_level, white_level=self.nbit_max)
-
     def response_curve(self, img_spectral):
-        """Apply spectral response curve to get a monochrome raw image.
+        """Apply spectral response curve to get a monochrome image.
 
         A spectral image (one channel per sample of ``wavelengths``) is weighted
         by the spectral response. Other input, such as the linear camera RGB that
@@ -127,7 +131,7 @@ class MonoSensor(Sensor):
             img_spectral: Spectral image (B, N_wavelengths, H, W), or RGB (B, 3, H, W).
 
         Returns:
-            img_raw: Monochrome raw image, (B, 1, H, W)
+            img_mono: Monochrome image, (B, 1, H, W)
         """
         if self.wavelengths is not None and img_spectral.shape[1] == len(self.wavelengths):
             img_raw = (
@@ -141,72 +145,3 @@ class MonoSensor(Sensor):
                 img_raw = img_spectral.mean(dim=1, keepdim=True)
 
         return img_raw
-
-    def linrgb2raw(self, img_linear, quantize=True):
-        """Convert linear image to n-bit raw digital number.
-
-        Applies spectral response (RGB to Mono) and quantization.
-
-        Args:
-            img_linear: Tensor of shape (B, C, H, W), range [0, 1].
-            quantize: Round to integer DN. Defaults to True.
-
-        Returns:
-            img_nbit: Tensor of shape (B, 1, H, W), range [~black_level, 2**bit - 1].
-        """
-        # 1. Apply spectral response (RGB -> Mono)
-        img_mono = self.response_curve(img_linear)
-
-        # 2. Scale and add black level
-        img_nbit = img_mono * (self.nbit_max - self.black_level) + self.black_level
-
-        # 3. Quantize
-        if quantize:
-            img_nbit = torch.round(img_nbit)
-        return img_nbit
-
-    def simu_noise(self, img_raw, iso):
-        """Simulate sensor noise considering sensor quantization and noise model.
-
-        Args:
-            img_raw: N-bit clean image, (B, C, H, W), range [0, 2**bit - 1]
-            iso: (B,)
-
-        Returns:
-            img_raw_noisy: N-bit noisy image, (B, C, H, W), range [0, 2**bit - 1]
-
-        Reference:
-            [1] "Unprocessing Images for Learned Raw Denoising."
-            [2] https://www.photonstophotos.net/Charts/RN_ADU.htm
-            [3] https://www.photonstophotos.net/Investigations/Measurement_and_Sample_Variation.htm
-            [4] https://www.dpreview.com/forums/thread/4669806
-        """
-        nbit_max = self.nbit_max
-        black_level = self.black_level
-        device = img_raw.device
-
-        # Calculate noise standard deviation
-        shotnoise_std = torch.clamp(
-            self.shotnoise_std_alpha * torch.sqrt(torch.clamp(img_raw - black_level, min=0.0))
-            + self.shotnoise_std_beta,
-            0.0,
-        )
-        # Noise was measured at analog gain 1.0; high ISO extrapolates as digital gain.
-        gain_analog = 1.0
-        gain_digit = (iso / self.iso_base).view(-1, 1, 1, 1)
-        noise_std = torch.sqrt(
-            shotnoise_std**2 * gain_digit * gain_analog
-            + self.readnoise_std**2 * gain_digit**2
-        )
-
-        # Sample random noise
-        noise_sample = (
-            torch.normal(mean=0.0, std=1.0, size=img_raw.size(), device=device)
-            * noise_std
-        )
-        img_raw_noisy = img_raw + noise_sample
-
-        # Clip and quantize
-        img_raw_noisy = torch.clip(img_raw_noisy, 0.0, nbit_max)
-        img_raw_noisy = torch.round(img_raw_noisy)
-        return img_raw_noisy

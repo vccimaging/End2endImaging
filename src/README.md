@@ -32,7 +32,7 @@ Image sensors: exposure, color filter sampling, noise, and ADC. Sensors do not h
 | `res`, `size` | Pixel resolution and physical size |
 | `to(device)` | Move the sensor to a device |
 
-The capture stages (`expose`, `response_curve`, `linrgb2raw`, `simu_noise`) are internal: a new sensor model can change them without touching `Camera`. Packing the raw data for a network is on the ISP side (`isp.bayer2rggb`).
+The capture stages (`response_curve`, `color_filter`, `gains`, `read_out`) are internal: a new sensor model can change them without touching `Camera`. Packing the raw data for a network is on the ISP side (`isp.bayer2rggb`). The pixel model (photoelectrons, analog and digital gain, noise, ADC) and its config keys are described in [sensor/README.md](sensor/README.md).
 
 ## `isp/`
 

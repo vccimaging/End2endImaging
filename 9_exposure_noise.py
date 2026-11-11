@@ -14,6 +14,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import math
 import os
 
@@ -27,9 +28,22 @@ from PIL import Image
 
 from src import Camera
 
-# canon_r6.json has no measured noise profile; assume typical 14-bit values [DN]
-READ_NOISE_STD = 2.0
-SHOT_NOISE_STD_ALPHA = 0.5
+# The noise comes from canon_r6.json, which has assumed typical full-frame values,
+# not R6 measurements. Without a full well the sensor counts no electrons, so it has no noise.
+NOISE_OFF = {"full_well": None, "read_noise_pre_gain": 0.0, "read_noise_post_gain": 0.0}
+
+
+@contextlib.contextmanager
+def noise_off(sensor):
+    """Switch the sensor noise off, and restore it on exit."""
+    saved = {key: getattr(sensor, key) for key in NOISE_OFF}
+    for key, value in NOISE_OFF.items():
+        setattr(sensor, key, value)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            setattr(sensor, key, value)
 
 
 def load_image(path="./datasets/bird.png", res=256):
@@ -40,6 +54,20 @@ def load_image(path="./datasets/bird.png", res=256):
     img = img.crop(((w - s) // 2, (h - s) // 2, (w + s) // 2, (h + s) // 2))
     img = np.array(img.resize((res, res), Image.BICUBIC))
     return torch.from_numpy(img).float().permute(2, 0, 1).unsqueeze(0) / 255.0
+
+
+def render(camera, img, settings):
+    """Render one capture.
+
+    Returns:
+        tuple: (RGGB in [0, 1], (1, 4, H/2, W/2); data_dict with the settings 3A picked).
+    """
+    torch.manual_seed(0)
+    data_dict = {"img": img.clone(), "field_center": torch.zeros(1, 2)}
+    data_dict.update({k: torch.tensor([float(v)]) for k, v in settings.items()})
+    with torch.no_grad():
+        data_lq, _ = camera.render(data_dict, render_mode="psf_patch", output_type="rggbif")
+    return data_lq[:, :4], data_dict  # channels 4, 5 are ISO and field
 
 
 def capture(camera, img, **settings):
@@ -54,17 +82,10 @@ def capture(camera, img, **settings):
         tuple: (noisy RGB image (H, W, 3), raw SNR [dB], exposure time [s] or None,
             ISO, clipped pixel fraction).
     """
-    sensor = camera.sensor
     rggb = {}
     for noisy in (True, False):
-        sensor.readnoise_std = READ_NOISE_STD if noisy else 0.0
-        sensor.shotnoise_std_alpha = SHOT_NOISE_STD_ALPHA if noisy else 0.0
-        torch.manual_seed(0)
-        data_dict = {"img": img.clone(), "field_center": torch.zeros(1, 2)}
-        data_dict.update({k: torch.tensor([float(v)]) for k, v in settings.items()})
-        with torch.no_grad():
-            data_lq, _ = camera.render(data_dict, render_mode="psf_patch", output_type="rggbif")
-        rggb[noisy] = data_lq[:, :4]  # RGGB in [0, 1]; channels 4, 5 are ISO and field
+        with contextlib.nullcontext() if noisy else noise_off(camera.sensor):
+            rggb[noisy], data_dict = render(camera, img, settings)
 
     # 3A writes the settings it picked back into data_dict
     exposure_time = data_dict.get("exposure_time")
