@@ -14,7 +14,7 @@
 </div>
 
 <p align="center">
-    <a href="https://vccimaging.github.io/End2endImaging/">Docs</a> •
+    <a href="https://www.ai4optics.com/end2endimaging/">Docs</a> •
     <a href="#community">Community</a> •
     <a href="#citation">Citation</a>
 </p>
