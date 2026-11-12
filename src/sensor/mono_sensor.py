@@ -7,7 +7,7 @@ import json
 
 import torch
 
-from .sensor import Sensor
+from .sensor import Sensor, _Default
 
 
 class MonoSensor(Sensor):
@@ -26,10 +26,11 @@ class MonoSensor(Sensor):
         res=(4000, 3000),
         iso_base=None,
         quantum_efficiency=None,
-        full_well=6000.0,
-        read_noise_pre_gain=3.0,
+        full_well=_Default(6000.0),
+        read_noise_pre_gain=_Default(3.0),
         read_noise_post_gain=0.0,
         analog_gain_max=None,
+        noise_profile=None,
         wavelengths=None,
         spectral_response=None,
         exposure_calib=1.0,
@@ -51,6 +52,10 @@ class MonoSensor(Sensor):
             read_noise_post_gain (float): Read noise after the analog gain
                 [DN rms]. Default 0.0.
             analog_gain_max (float): Maximum analog gain. Default None (unlimited).
+            noise_profile (NoiseProfile or callable): Calibrated raw noise
+                statistics, in place of the pixel noise model; the default
+                full well and read noise are then dropped. See
+                [`Sensor`][src.sensor.sensor.Sensor]. Default None.
             wavelengths (list, optional): Wavelengths for spectral response.
             spectral_response (list, optional): Spectral response values.
             exposure_calib (float): Exposure calibration multiplier. Default 1.0.
@@ -70,6 +75,7 @@ class MonoSensor(Sensor):
             read_noise_pre_gain=read_noise_pre_gain,
             read_noise_post_gain=read_noise_post_gain,
             analog_gain_max=analog_gain_max,
+            noise_profile=noise_profile,
         )
 
         # Spectral response curve

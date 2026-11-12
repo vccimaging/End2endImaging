@@ -29,8 +29,9 @@ from PIL import Image
 from src import Camera
 
 # The noise comes from canon_r6.json, which has assumed typical full-frame values,
-# not R6 measurements. Without a full well the sensor counts no electrons, so it has no noise.
-NOISE_OFF = {"full_well": None, "read_noise_pre_gain": 0.0, "read_noise_post_gain": 0.0}
+# not R6 measurements. Without a full well the sensor counts no electrons, so it has no noise;
+# a calibrated noise profile, if the config has one, is switched off too.
+NOISE_OFF = {"full_well": None, "read_noise_pre_gain": 0.0, "read_noise_post_gain": 0.0, "noise_profile": None}
 
 
 @contextlib.contextmanager

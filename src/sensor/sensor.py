@@ -2,9 +2,11 @@
 
 The base ``Sensor`` holds the pixel model shared by all sensors. With its
 defaults it is ideal: no noise and no ADC, raw is the normalized signal in
-[0, 1]. ``RGBSensor`` adds a Bayer color filter array and ``MonoSensor`` a
-monochrome response. The ISP is separate (``src.isp``); ``Camera`` pairs this
-sensor with ``GammaISP``.
+[0, 1]. A calibrated noise profile (``src.sensor.noise_profile``) can replace
+the pixel noise model when only measured raw noise statistics are known.
+``RGBSensor`` adds a Bayer color filter array and ``MonoSensor`` a monochrome
+response. The ISP is separate (``src.isp``); ``Camera`` pairs this sensor with
+``GammaISP``.
 
 Note: This sensor model is used in various renderers, including Blender, for
 physically-based camera simulation.
@@ -17,6 +19,8 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
+
+from .noise_profile import as_noise_profile, load_noise_profile
 
 # Photons per lux*s per um^2 for 555 nm light, where 1 lux = 1/683 W/m^2.
 _PLANCK = 6.62607015e-34  # J*s
@@ -31,6 +35,11 @@ NOISE_KEYS = (
     "read_noise_post_gain",
     "analog_gain_max",
 )
+LEGACY_NOISE_KEYS = ("read_noise_std", "shot_noise_std_alpha", "shot_noise_std_beta")
+
+
+class _Default(float):
+    """A subclass's default pixel noise parameter. A noise profile drops it; an explicit value conflicts."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,15 @@ class Sensor(nn.Module):
     ``K g_a g_d S + (K g_a g_d read_noise_pre_gain)^2 + (g_d read_noise_post_gain)^2``,
     plus quantization (``g_d^2 / 12``).
 
+    Calibrated noise: with ``noise_profile``, measured noise statistics replace
+    the photoelectron and read noise stages (1, 2, and 4). The gains stay
+    separate: the profile gives the noise at the ADC for the analog gain, at the
+    analog ISO ``iso_base * g_a``, and digital gain then scales the digital
+    numbers as above. ``analog_gain_max`` sets where the camera switches from
+    analog to digital gain, and the profile is calibrated at analog ISOs from
+    ``iso_base`` up to ``iso_base * analog_gain_max``. See
+    [`noise_profile`][src.sensor.noise_profile].
+
     Sensitivity: the saturation-based ISO (ISO 12232) fixes the normalized
     signal per lux, :meth:`exposure_gain`. The electrons per lux follow from
     either ``iso_base`` or ``quantum_efficiency`` and the pixel area, and the
@@ -123,6 +141,8 @@ class Sensor(nn.Module):
         read_noise_pre_gain (float): Read noise before the analog gain [e- rms].
         read_noise_post_gain (float): Read noise after the analog gain [DN rms].
         analog_gain_max (float or None): Maximum analog gain; ``None`` is unlimited.
+        noise_profile (NoiseProfile or None): Calibrated raw noise statistics,
+            in place of the pixel noise model.
 
     Example:
         >>> sensor = Sensor(size=(8.0, 6.0), res=(4000, 3000))
@@ -142,6 +162,7 @@ class Sensor(nn.Module):
         read_noise_pre_gain=0.0,
         read_noise_post_gain=0.0,
         analog_gain_max=None,
+        noise_profile=None,
     ):
         """Initialize a sensor. The defaults give an ideal sensor.
 
@@ -170,12 +191,21 @@ class Sensor(nn.Module):
                 gain [DN rms]. Defaults to 0.
             analog_gain_max (float, optional): Maximum analog gain; digital gain
                 covers higher ISOs. Defaults to None (unlimited).
+            noise_profile (NoiseProfile or callable, optional): Calibrated raw
+                noise statistics at the analog ISOs, in place of the pixel noise
+                model; ``analog_gain_max`` still splits ISO into analog and
+                digital gain, and ``iso_base`` defaults to the lowest calibrated
+                ISO. A function ``std(signal, iso)`` [DN] is wrapped in a
+                ``FunctionProfile``. Defaults to None: the pixel model gives the
+                noise.
 
         Raises:
             ValueError: If the gain and noise parameters are inconsistent: both
                 ``iso_base`` and ``quantum_efficiency``, ``quantum_efficiency``
-                or ``read_noise_pre_gain`` without ``full_well``, or
-                ``analog_gain_max`` below 1.
+                or ``read_noise_pre_gain`` without ``full_well``,
+                ``analog_gain_max`` below 1, ``noise_profile`` with any pixel
+                noise parameter, or a profile whose calibrated ISOs are not the
+                analog ISOs from ``iso_base`` to ``iso_base * analog_gain_max``.
         """
         super().__init__()
 
@@ -192,7 +222,26 @@ class Sensor(nn.Module):
         self.black_level = black_level
         self.bayer_pattern = None
 
-        # Gain and noise
+        # Gain and noise. A noise profile replaces the pixel noise model, so it
+        # drops a subclass's default noise parameters and conflicts with given ones.
+        noise_profile = as_noise_profile(noise_profile)
+        if noise_profile is not None:
+            full_well = None if isinstance(full_well, _Default) else full_well
+            read_noise_pre_gain = 0.0 if isinstance(read_noise_pre_gain, _Default) else read_noise_pre_gain
+            pixel_noise = {
+                "quantum_efficiency": quantum_efficiency,
+                "full_well": full_well,
+                "read_noise_pre_gain": read_noise_pre_gain or None,
+                "read_noise_post_gain": read_noise_post_gain or None,
+            }
+            given = [name for name, value in pixel_noise.items() if value is not None]
+            if given:
+                raise ValueError(
+                    f"noise_profile replaces the pixel noise model; do not also give {given}."
+                )
+        full_well = float(full_well) if isinstance(full_well, _Default) else full_well
+        if isinstance(read_noise_pre_gain, _Default):
+            read_noise_pre_gain = float(read_noise_pre_gain)
         if quantum_efficiency is not None:
             if iso_base is not None:
                 raise ValueError(
@@ -208,12 +257,59 @@ class Sensor(nn.Module):
             raise ValueError("read_noise_pre_gain [e-] needs full_well to convert electrons to DN.")
         if analog_gain_max is not None and analog_gain_max < 1:
             raise ValueError(f"analog_gain_max must be at least 1, got {analog_gain_max}.")
+        calibrated_isos = getattr(noise_profile, "iso", None)
+        if calibrated_isos is not None:
+            iso_base = self._check_profile_isos(calibrated_isos, iso_base, analog_gain_max)
         self.iso_base = iso_base if iso_base is not None else 100
         self.quantum_efficiency = quantum_efficiency
         self.full_well = full_well
         self.read_noise_pre_gain = read_noise_pre_gain
         self.read_noise_post_gain = read_noise_post_gain
         self.analog_gain_max = analog_gain_max
+        self.noise_profile = noise_profile
+
+    @staticmethod
+    def _check_profile_isos(isos, iso_base, analog_gain_max):
+        """Check that a profile's calibrated ISOs are the analog ISOs, and return the base ISO.
+
+        The profile is evaluated at the analog ISO ``iso_base * g_a``, from
+        ``iso_base`` (unity gain, also for ISOs below it) up to ``iso_base *
+        analog_gain_max``. So the lowest calibrated ISO is the base ISO, and with
+        ``analog_gain_max`` the highest is the top of the analog range.
+
+        Args:
+            isos (list): Calibrated ISOs, increasing.
+            iso_base (float or None): Base ISO. None: the lowest calibrated ISO.
+            analog_gain_max (float or None): Maximum analog gain.
+
+        Returns:
+            float: The base ISO.
+
+        Raises:
+            ValueError: If the calibrated ISOs do not match the analog range.
+        """
+        if iso_base is None:
+            iso_base = isos[0]
+        elif not math.isclose(isos[0], iso_base, rel_tol=1e-6):
+            raise ValueError(
+                f"The noise profile's lowest calibrated ISO ({isos[0]:g}) must be the base ISO "
+                f"({iso_base:g}), where the analog gain is 1. Leave iso_base unset to use it."
+            )
+        if analog_gain_max is not None:
+            iso_analog_max = iso_base * analog_gain_max
+            if not math.isclose(isos[-1], iso_analog_max, rel_tol=1e-6):
+                problem = (
+                    f"calibrated ISO {isos[-1]:g} is above it and includes digital gain, which the "
+                    "sensor applies itself; drop it, or raise analog_gain_max"
+                    if isos[-1] > iso_analog_max
+                    else f"analog ISOs above {isos[-1]:g} are not calibrated; calibrate them, or "
+                    "lower analog_gain_max"
+                )
+                raise ValueError(
+                    f"The noise profile must cover the analog ISOs {iso_base:g} to "
+                    f"{iso_analog_max:g} (analog_gain_max {analog_gain_max:g}): {problem}."
+                )
+        return iso_base
 
     @classmethod
     def from_config(cls, sensor_file):
@@ -242,9 +338,10 @@ class Sensor(nn.Module):
     def noise_config(config, full_scale):
         """Gain and noise keyword arguments from a sensor config dict.
 
-        Reads the keys in ``NOISE_KEYS`` and ``iso_base``. A missing key turns
-        its term off: no full well means no shot noise, and missing read noise
-        is zero. Configs with the older DN-domain keys
+        Reads the keys in ``NOISE_KEYS`` and ``iso_base``, or a calibrated
+        ``"noise_profile"`` section (``load_noise_profile``) in place of the
+        pixel noise keys. A missing key turns its term off: no full well means
+        no shot noise, and missing read noise is zero. Configs with the older DN-domain keys
         (``shot_noise_std_alpha``, ``read_noise_std``, both at base ISO) are
         converted: the system gain is ``K = alpha^2`` [DN/e-], so ``full_well =
         full_scale / K`` and ``read_noise_pre_gain = read_noise_std / K``.
@@ -257,9 +354,9 @@ class Sensor(nn.Module):
             dict: Keyword arguments for the sensor constructor.
 
         Raises:
-            ValueError: If old keys cannot be converted: ``shot_noise_std_beta``
-                is nonzero, or ``read_noise_std`` is given without
-                ``shot_noise_std_alpha``.
+            ValueError: If ``noise_profile`` is given with pixel noise keys, or
+                old keys cannot be converted: ``shot_noise_std_beta`` is nonzero,
+                or ``read_noise_std`` is given without ``shot_noise_std_alpha``.
         """
         kwargs = {
             "iso_base": config.get("iso_base"),
@@ -268,19 +365,29 @@ class Sensor(nn.Module):
             "read_noise_pre_gain": 0.0,
             "read_noise_post_gain": 0.0,
             "analog_gain_max": None,
+            "noise_profile": None,
         }
+        if "noise_profile" in config:
+            pixel_keys = [key for key in NOISE_KEYS if key != "analog_gain_max"] + list(LEGACY_NOISE_KEYS)
+            given = [key for key in pixel_keys if key in config]
+            if given:
+                raise ValueError(f"noise_profile replaces the pixel noise model; remove {given} from the config.")
+            kwargs["noise_profile"] = load_noise_profile(config["noise_profile"], full_scale)
+            kwargs["analog_gain_max"] = config.get("analog_gain_max")
+            return kwargs
         if any(key in config for key in NOISE_KEYS):
             kwargs.update({key: config[key] for key in NOISE_KEYS if key in config})
             return kwargs
-        if not any(key in config for key in ("read_noise_std", "shot_noise_std_alpha", "shot_noise_std_beta")):
+        if not any(key in config for key in LEGACY_NOISE_KEYS):
             return kwargs
 
         alpha = config.get("shot_noise_std_alpha", 0.0)
         read_noise = config.get("read_noise_std", 0.0)
         if config.get("shot_noise_std_beta", 0.0):
             raise ValueError(
-                "shot_noise_std_beta has no physical equivalent; set full_well and "
-                "read_noise_pre_gain instead."
+                "shot_noise_std_beta has no pixel model equivalent; give the calibrated "
+                'noise as a "noise_profile" section instead (a "table" of the measured std '
+                "per signal level), or set full_well and read_noise_pre_gain."
             )
         if alpha == 0:
             if read_noise:
@@ -450,12 +557,17 @@ class Sensor(nn.Module):
             iso (Tensor): ISO, scalar or (B,).
             noise (bool, optional): Add sensor noise. Defaults to True.
 
+        With a ``noise_profile``, its measured noise replaces shot and read
+        noise, with the same gains (:meth:`read_out_profile`).
+
         Returns:
             img_raw: Raw image in digital numbers, range [0, white_level].
 
         Raises:
             ValueError: If ``read_noise_pre_gain`` is set without ``full_well``.
         """
+        if noise and self.noise_profile is not None:
+            return self.read_out_profile(signal, iso)
         g_a, g_d = self.gains(iso)
         g_a = g_a.to(signal.dtype).reshape(-1, 1, 1, 1)
         g_d = g_d.to(signal.dtype).reshape(-1, 1, 1, 1)
@@ -480,6 +592,43 @@ class Sensor(nn.Module):
         if noise and self.read_noise_post_gain:
             raw = raw + torch.randn_like(raw) * self.read_noise_post_gain
         raw = self._quantize(raw)
+
+        # Digital gain on the digital numbers
+        return self._quantize(black_level + g_d * (raw - black_level))
+
+    def read_out_profile(self, signal, iso):
+        """Pixel readout with calibrated noise from ``noise_profile``.
+
+        The same gain chain as :meth:`read_out`, with the profile's measured
+        noise in place of shot and read noise:
+
+        1. **Analog gain**: the clean signal at the ADC, ``S = min(signal / g_d,
+           g_a) * (white_level - black_level)`` [DN above black]; it saturates
+           where the pixel model's full well does.
+        2. **Noise** from the profile at the analog ISO ``iso_base * g_a``.
+        3. **ADC**: offset by the black level, quantized, clipped.
+        4. **Digital gain** ``g_d`` on the digital numbers, quantized again.
+
+        Args:
+            signal: Per-pixel signal, the fraction of full scale at this ISO,
+                shape (B, C, H, W).
+            iso (Tensor): ISO, scalar or (B,).
+
+        Returns:
+            img_raw: Raw image in digital numbers, range [0, white_level].
+
+        Raises:
+            ValueError: If the analog ISO is outside a calibrated profile's ISOs.
+        """
+        g_a, g_d = self.gains(iso)
+        iso_analog = (self.iso_base * g_a).to(signal.dtype).reshape(-1).expand(signal.shape[0])
+        g_a = g_a.to(signal.dtype).reshape(-1, 1, 1, 1)
+        g_d = g_d.to(signal.dtype).reshape(-1, 1, 1, 1)
+        black_level, full_scale = self.black_level, self.white_level - self.black_level
+
+        # Analog signal and its measured noise at the ADC
+        clean = torch.minimum((signal / g_d).clamp(min=0.0), g_a) * full_scale
+        raw = self._quantize(black_level + self.noise_profile.sample(clean, iso_analog))
 
         # Digital gain on the digital numbers
         return self._quantize(black_level + g_d * (raw - black_level))

@@ -12,6 +12,12 @@ import torch
 from src.sensor.sensor import PHOTONS_PER_LUX_S_UM2, RawFormat, Sensor
 from src.sensor.mono_sensor import MonoSensor
 from src.sensor.rgb_sensor import RGBSensor
+from src.sensor.noise_profile import (
+    FunctionProfile,
+    PoissonGaussianProfile,
+    TabulatedProfile,
+    load_noise_profile,
+)
 from src.camera import AutoExposure, AutoWhiteBalance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -462,7 +468,7 @@ class TestNoiseConfig:
         assert s.full_well is None and s.read_noise_pre_gain == 0.0
 
     def test_legacy_beta_rejected(self, tmp_path):
-        with pytest.raises(ValueError, match="beta"):
+        with pytest.raises(ValueError, match="beta.*noise_profile"):
             RGBSensor.from_config(self.write(tmp_path, shot_noise_std_alpha=0.5, shot_noise_std_beta=0.1))
 
     def test_canon_r6_noise(self):
@@ -479,6 +485,226 @@ class TestNoiseConfig:
         torch.manual_seed(0)
         noisy = sensor.capture_normalized(signal, 3200)
         assert not torch.equal(noisy, sensor.capture_normalized(signal, 3200, noise=False))
+
+
+class TestNoiseProfile:
+    """Calibrated noise statistics in place of the pixel model. All profile values are illustrative."""
+
+    BL = 2048
+    FS = 2**14 - 1 - BL  # full scale [DN]
+    # var = a * S + b at the analog ISOs 100 and 400
+    ISO, A, B = [100, 400], [0.5, 2.0], [16.0, 40.0]
+
+    def profile(self, **kwargs):
+        return PoissonGaussianProfile(iso=self.ISO, a=self.A, b=self.B, **kwargs)
+
+    def table(self):
+        """The same noise as ``profile``, as measured std at signal levels."""
+        levels = [0.0, 1000.0, 4000.0, float(self.FS)]
+        std = [[math.sqrt(a * s + b) for s in levels] for a, b in zip(self.A, self.B)]
+        return TabulatedProfile(iso=self.ISO, signal=levels, std=std)
+
+    def sensor(self, profile, device, analog_gain_max=None):
+        return RGBSensor(bit=14, black_level=self.BL, noise_profile=profile, analog_gain_max=analog_gain_max).to(
+            device
+        )
+
+    def flat(self, sensor, level, iso, n=256):
+        """Raw above the black level [DN] for a flat field at ``level`` of full scale."""
+        signal = torch.full((1, 3, n, n), float(level), device=sensor.device)
+        return sensor.capture_normalized(signal, iso) - self.BL
+
+    # (ISO, digital gain, a, b) of the output with analog gain up to 4 (ISO 400): analog ISOs as
+    # calibrated and interpolated; ISO 1600 is ISO 400 times digital gain 4, so a -> 4 a and b -> 16 b;
+    # ISO 50 is ISO 100 times digital gain 0.5.
+    CASES = [(100, 1, 0.5, 16.0), (400, 1, 2.0, 40.0), (200, 1, 1.0, 24.0), (1600, 4, 8.0, 640.0), (50, 0.5, 0.25, 4.0)]
+
+    @pytest.mark.parametrize("form", ["poisson", "gaussian", "table"])
+    @pytest.mark.parametrize("iso, g_d, a, b", CASES)
+    def test_variance(self, device_auto, form, iso, g_d, a, b):
+        """The raw variance is a * S + b, plus the ADC rounding scaled by the digital gain, in every form."""
+        profile = self.table() if form == "table" else self.profile(sampling=form)
+        sensor = self.sensor(profile, device_auto, analog_gain_max=4)
+        torch.manual_seed(0)
+        raw = self.flat(sensor, 0.15, iso)
+        signal = 0.15 * self.FS
+        assert raw.mean().item() == pytest.approx(signal, abs=0.5 * g_d)
+        assert raw.var().item() == pytest.approx(a * signal + b + g_d**2 / 12, rel=0.03)
+
+    def test_digital_gain_levels(self, device_auto):
+        """Digital gain scales the digital numbers after the ADC: output levels are g_d DN apart."""
+        sensor = self.sensor(self.profile(), device_auto, analog_gain_max=4)
+        torch.manual_seed(0)
+        assert torch.all(self.flat(sensor, 0.15, 1600) % 4 == 0)  # digital gain 4
+        assert not torch.all(self.flat(sensor, 0.15, 400) % 4 == 0)  # analog gain 4
+
+    def test_uncalibrated_analog_iso(self, device_auto):
+        """An analog ISO outside the calibration raises: the profile cannot tell how analog gain scales it."""
+        sensor = self.sensor(self.profile(), device_auto)  # analog gain unlimited
+        with pytest.raises(ValueError, match=r"Analog ISO \[800.0\] is outside .*\[100, 400\].*analog_gain_max"):
+            self.flat(sensor, 0.15, 800)
+        with pytest.raises(ValueError, match="outside"):
+            self.profile().variance(torch.ones(1, 1, 2, 2), torch.tensor([90.0]))
+
+    def test_calibrated_isos_are_analog(self):
+        """The calibrated ISOs run from the base ISO to the top of the analog range."""
+        assert RGBSensor(noise_profile=self.profile(), analog_gain_max=4).analog_gain_max == 4
+        assert RGBSensor(noise_profile=PoissonGaussianProfile(iso=[200, 800], a=[1, 4], b=[1, 1])).iso_base == 200
+        with pytest.raises(ValueError, match="includes digital gain"):
+            RGBSensor(noise_profile=self.profile(), analog_gain_max=2)
+        with pytest.raises(ValueError, match="not calibrated"):
+            RGBSensor(noise_profile=self.profile(), analog_gain_max=8)
+        with pytest.raises(ValueError, match="base ISO"):
+            RGBSensor(noise_profile=self.profile(), iso_base=200)
+
+    def test_table_interpolates_variance(self):
+        """Between levels the table interpolates the variance, exact for Poisson-Gaussian noise."""
+        signal = torch.tensor([0.0, 500.0, 2500.0, 9000.0, 30000.0]).reshape(1, 1, 1, 5)
+        iso = torch.tensor([300.0])
+        expected = self.profile().variance(signal.clamp(max=self.FS), iso)
+        assert torch.allclose(self.table().variance(signal, iso), expected, rtol=1e-5)
+
+    def test_poisson_at_low_counts(self, device_auto):
+        """With b = 0 the noise is a * Poisson(S / a): whole multiples of a, mean and variance S / a."""
+        sensor = self.sensor(PoissonGaussianProfile(iso=[100], a=[4.0], b=[0.0]), device_auto)
+        torch.manual_seed(0)
+        raw = self.flat(sensor, 2 * 4.0 / self.FS, 100)  # 2 electrons
+        assert torch.all(raw % 4 == 0)
+        electrons = raw / 4
+        assert electrons.mean().item() == pytest.approx(2.0, rel=0.02)
+        assert electrons.var().item() == pytest.approx(2.0, rel=0.03)
+        assert (electrons == 0).float().mean().item() == pytest.approx(math.exp(-2), rel=0.05)
+
+    def test_function(self, device_auto):
+        """A fitted function gives the std directly, here linear in the signal."""
+        sensor = self.sensor(lambda s, iso: 0.01 * s + 3.0 * iso / 100, device_auto)
+        assert isinstance(sensor.noise_profile, FunctionProfile)
+        torch.manual_seed(0)
+        for level, iso in [(0.0, 400), (0.5, 100)]:
+            raw = self.flat(sensor, level, iso)
+            std = 0.01 * level * self.FS + 3.0 * iso / 100
+            assert raw.std().item() == pytest.approx(std, rel=0.03)
+
+    def test_function_gets_analog_iso(self, device_auto):
+        """A function sees the analog ISO; the sensor applies the digital gain after it."""
+        seen = []
+
+        def std(signal, iso):
+            seen.append(iso.flatten().tolist())
+            return torch.full_like(signal, 5.0)
+
+        sensor = self.sensor(std, device_auto, analog_gain_max=4)
+        torch.manual_seed(0)
+        raw = self.flat(sensor, 0.15, 1600)
+        assert seen == [[400.0]]
+        assert raw.std().item() == pytest.approx(4 * math.sqrt(25 + 1 / 12), rel=0.03)
+
+    def test_noise_off_and_saturation(self, device_auto):
+        """noise=False is the pixel model's clean readout; saturation and white point follow the gains."""
+        sensor = self.sensor(self.profile(), device_auto)
+        ideal = RGBSensor(bit=14, black_level=self.BL, full_well=None, read_noise_pre_gain=0.0).to(device_auto)
+        signal = torch.rand(2, 3, 16, 16, device=device_auto) * 1.2
+        for iso in (50, 400):
+            assert torch.equal(
+                sensor.capture_normalized(signal, iso, noise=False), ideal.capture_normalized(signal, iso, noise=False)
+            )
+        torch.manual_seed(0)
+        assert torch.all(self.flat(sensor, 1.5, 400) == self.FS)  # analog gain 4: the ADC clips
+        assert self.flat(sensor, 1.5, 50).max().item() == round(0.5 * self.FS)  # ISO 50: digital gain 0.5
+
+    def test_gradient(self, device_auto):
+        """Profile noise passes the gradient straight through, like the pixel model, with analog and digital gain."""
+        for sampling, iso in [("poisson", 400), ("gaussian", 400), ("poisson", 1600)]:
+            sensor = self.sensor(self.profile(sampling=sampling), device_auto, analog_gain_max=4)
+            signal = torch.full((1, 3, 16, 16), 0.2, device=device_auto, requires_grad=True)
+            sensor.capture_normalized(signal, iso).sum().backward()
+            assert signal.grad.sum().item() == pytest.approx(16 * 16 * self.FS, rel=1e-4)
+
+    def test_mono_sensor(self, device_auto):
+        sensor = MonoSensor(bit=14, black_level=self.BL, noise_profile=self.profile()).to(device_auto)
+        torch.manual_seed(0)
+        raw = self.flat(sensor, 0.15, 100)
+        assert raw.var().item() == pytest.approx(0.5 * 0.15 * self.FS + 16 + 1 / 12, rel=0.03)
+
+    def test_replaces_pixel_model(self):
+        """A profile drops the subclass's default noise and conflicts with given pixel noise parameters."""
+        sensor = RGBSensor(noise_profile=self.profile())
+        assert sensor.full_well is None and sensor.read_noise_pre_gain == 0.0
+        assert RGBSensor().full_well == 6000.0  # default without a profile
+        for key, value in [("full_well", 6000.0), ("read_noise_pre_gain", 3.0), ("read_noise_post_gain", 1.0)]:
+            with pytest.raises(ValueError, match="noise_profile"):
+                RGBSensor(noise_profile=self.profile(), **{key: value})
+
+    def test_checks(self):
+        with pytest.raises(ValueError, match="increasing"):
+            PoissonGaussianProfile(iso=[400, 100], a=[1, 1], b=[1, 1])
+        with pytest.raises(ValueError, match="one value per ISO"):
+            PoissonGaussianProfile(iso=[100, 400], a=[1], b=[1, 1])
+        with pytest.raises(ValueError, match="gaussian"):
+            PoissonGaussianProfile(iso=[100], a=[1], b=[-2.0])
+        with pytest.raises(ValueError, match="one row per ISO"):
+            TabulatedProfile(iso=[100, 400], signal=[0, 100], std=[[1, 2]])
+        with pytest.raises(TypeError):
+            FunctionProfile(3.0)
+
+    def test_negative_offset(self, device_auto):
+        """A fit with b < 0 works with Gaussian sampling, which clamps the variance at zero."""
+        sensor = self.sensor(PoissonGaussianProfile(iso=[100], a=[1.0], b=[-50.0], sampling="gaussian"), device_auto)
+        torch.manual_seed(0)
+        assert torch.equal(self.flat(sensor, 0.0, 100), torch.zeros(1, 1, 256, 256, device=device_auto))
+        raw = self.flat(sensor, 0.15, 100)
+        assert raw.var().item() == pytest.approx(0.15 * self.FS - 50 + 1 / 12, rel=0.03)
+
+    def test_normalized_units(self):
+        """Normalized (DNG) units: var_DN = full_scale * a_n * S + full_scale^2 * b_n."""
+        a_n, b_n = [0.5 / self.FS, 2.0 / self.FS], [16.0 / self.FS**2, 40.0 / self.FS**2]
+        normalized = load_noise_profile(
+            {"model": "poisson_gaussian", "units": "normalized", "iso": self.ISO, "a": a_n, "b": b_n}, self.FS
+        )
+        signal = torch.tensor([0.0, 100.0, 5000.0]).reshape(1, 1, 1, 3)
+        iso = torch.tensor([250.0])
+        assert torch.allclose(normalized.variance(signal, iso), self.profile().variance(signal, iso))
+        levels = [0.0, 0.5, 1.0]
+        table = load_noise_profile(
+            {"model": "table", "units": "normalized", "iso": [100], "signal": levels, "std": [[0.001, 0.002, 0.004]]},
+            self.FS,
+        )
+        assert table.signal == [v * self.FS for v in levels]
+        assert table.std == [[v * self.FS for v in (0.001, 0.002, 0.004)]]
+
+    def test_config(self, tmp_path):
+        config = {
+            "sensor_size": [36, 24],
+            "sensor_res": [5472, 3648],
+            "bit": 14,
+            "black_level": self.BL,
+            "analog_gain_max": 4,
+            "noise_profile": {"model": "poisson_gaussian", "iso": self.ISO, "a": self.A, "b": self.B},
+        }
+        path = tmp_path / "sensor.json"
+        path.write_text(json.dumps(config))
+        sensor = RGBSensor.from_config(path)
+        assert isinstance(sensor.noise_profile, PoissonGaussianProfile)
+        assert (sensor.noise_profile.a, sensor.noise_profile.b) == (self.A, self.B)
+        assert (sensor.full_well, sensor.iso_base, sensor.analog_gain_max) == (None, 100, 4)
+        assert MonoSensor.from_config(path).noise_profile.iso == [100.0, 400.0]
+        assert Sensor.from_config(path).noise_profile is None  # "simple" stays ideal
+
+        config["noise_profile"] = {"model": "table", "iso": [100, 400], "signal": [0, 100], "std": [[2, 4], [3, 6]]}
+        path.write_text(json.dumps(config))
+        assert isinstance(RGBSensor.from_config(path).noise_profile, TabulatedProfile)
+
+        for extra in ({"full_well": 40000}, {"read_noise_std": 2.0}):
+            path.write_text(json.dumps({**config, **extra}))
+            with pytest.raises(ValueError, match="noise_profile"):
+                RGBSensor.from_config(path)
+        config["noise_profile"] = {"model": "cubic", "iso": [100]}
+        path.write_text(json.dumps(config))
+        with pytest.raises(ValueError, match="model"):
+            RGBSensor.from_config(path)
+
+
+SAMPLINGS = ("poisson", "gaussian")
 
 
 class TestAutoExposure:

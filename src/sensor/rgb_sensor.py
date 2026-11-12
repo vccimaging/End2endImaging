@@ -5,7 +5,7 @@ import json
 import torch
 
 from .cfa import check_pattern, mosaic
-from .sensor import Sensor
+from .sensor import Sensor, _Default
 
 
 class RGBSensor(Sensor):
@@ -42,10 +42,11 @@ class RGBSensor(Sensor):
         bayer_pattern="rggb",
         iso_base=None,
         quantum_efficiency=None,
-        full_well=6000.0,
-        read_noise_pre_gain=3.0,
+        full_well=_Default(6000.0),
+        read_noise_pre_gain=_Default(3.0),
         read_noise_post_gain=0.0,
         analog_gain_max=None,
+        noise_profile=None,
         wavelengths=None,
         red_response=None,
         green_response=None,
@@ -73,6 +74,10 @@ class RGBSensor(Sensor):
             read_noise_post_gain (float): Read noise after the analog gain
                 [DN rms]. Default 0.0.
             analog_gain_max (float): Maximum analog gain. Default None (unlimited).
+            noise_profile (NoiseProfile or callable): Calibrated raw noise
+                statistics, in place of the pixel noise model; the default
+                full well and read noise are then dropped. See
+                [`Sensor`][src.sensor.sensor.Sensor]. Default None.
             wavelengths (list): Wavelengths.
             red_response (list): Red channel spectral response.
             green_response (list): Green channel spectral response.
@@ -95,6 +100,7 @@ class RGBSensor(Sensor):
             read_noise_pre_gain=read_noise_pre_gain,
             read_noise_post_gain=read_noise_post_gain,
             analog_gain_max=analog_gain_max,
+            noise_profile=noise_profile,
         )
         self.bayer_pattern = check_pattern(bayer_pattern)
 
